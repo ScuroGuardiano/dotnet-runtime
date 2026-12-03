@@ -445,6 +445,10 @@ enum CorInfoHelpFunc
     CORINFO_HELP_ASSIGN_BYREF,
     CORINFO_HELP_BULK_WRITEBARRIER,
 
+    /* GC load reference barrier (concurrently relocating GCs, see docs/design/features/shenandoah-gc.md) */
+
+    CORINFO_HELP_LOAD_REF_BARRIER,  // Object* (Object* obj): returns the canonical (to-space) copy of obj
+
     /* Accessing fields */
 
     CORINFO_HELP_GETFIELDADDR,

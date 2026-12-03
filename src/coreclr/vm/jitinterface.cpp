@@ -10655,6 +10655,13 @@ static CORJIT_FLAGS GetCompileFlags(PrepareCodeConfig* prepareConfig, MethodDesc
         flags.Set(CORJIT_FLAGS::CORJIT_FLAG_FROZEN_ALLOC_ALLOWED);
     }
 
+    // The GC relocates objects concurrently with managed code: every reference
+    // loaded from the heap must go through the load reference barrier.
+    if (GCHeapUtilities::UseLoadReferenceBarrier())
+    {
+        flags.Set(CORJIT_FLAGS::CORJIT_FLAG_GC_LOAD_BARRIERS);
+    }
+
     // Set optimization flags
     if (!flags.IsSet(CORJIT_FLAGS::CORJIT_FLAG_MIN_OPT))
     {

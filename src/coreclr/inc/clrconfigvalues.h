@@ -263,6 +263,8 @@ RETAIL_CONFIG_DWORD_INFO(UNSUPPORTED_HeapVerify, W("HeapVerify"), 0, "When set v
 RETAIL_CONFIG_DWORD_INFO(EXTERNAL_GCCpuGroup, W("GCCpuGroup"), 0, "Specifies if to enable GC to support CPU groups")
 RETAIL_CONFIG_STRING_INFO(EXTERNAL_GCName, W("GCName"), "")
 RETAIL_CONFIG_STRING_INFO(EXTERNAL_GCPath, W("GCPath"), "")
+RETAIL_CONFIG_DWORD_INFO(EXTERNAL_GCForceLoadBarriers, W("GCForceLoadBarriers"), 0, "Testing only: enable the load reference barrier pipeline (JIT + VM, ReadyToRun disabled) with a verifying identity barrier, independently of the GC in use")
+RETAIL_CONFIG_DWORD_INFO(EXTERNAL_GCLoadBarrierStats, W("GCLoadBarrierStats"), 0, "Print the number of load reference barrier slow path calls to stderr at process exit")
 /**
  * This flag allows us to force the runtime to use global allocation context on Windows x86/amd64 instead of thread allocation context just for testing purpose.
  * The flag is unsafe for a subtle reason. Although the access to the g_global_alloc_context is protected under a lock. The implementation of

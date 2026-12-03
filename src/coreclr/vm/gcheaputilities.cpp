@@ -9,6 +9,7 @@
 
 #include "../gc/env/gcenv.ee.h"
 #include "../gc/env/gctoeeinterface.standalone.inl"
+#include <minipal/log.h>
 
 // These globals are variables used within the GC and maintained
 // by the EE for use in write barriers. It is the responsibility
@@ -65,6 +66,11 @@ VersionInfo g_gc_version_info;
 
 // The module that contains the GC.
 PTR_VOID g_gc_module_base;
+
+// Load reference barrier state. See gcheaputilities.h and docs/design/features/shenandoah-gc.md.
+static uint32_t s_gc_lrb_state_none = 0;
+volatile uint32_t* g_gc_lrb_state = &s_gc_lrb_state_none;
+GcLoadReferenceBarrierSlowFn g_gc_lrb_slow = nullptr;
 
 bool GCHeapUtilities::s_useThreadAllocationContexts;
 
@@ -221,6 +227,11 @@ HMODULE LoadStandaloneGc(LPCWSTR libFileName, LPCWSTR libFilePath)
 }
 #endif // FEATURE_STANDALONE_GC
 
+#ifdef FEATURE_STANDALONE_GC
+// The standalone GC module, if one was loaded.
+HMODULE g_gc_standalone_module = nullptr;
+#endif // FEATURE_STANDALONE_GC
+
 // Loads and initializes a standalone GC, given the path to the GC
 // that we should load. Returns S_OK on success and the failed HRESULT
 // on failure.
@@ -236,6 +247,7 @@ HRESULT LoadAndInitializeGC(LPCWSTR standaloneGCName, LPCWSTR standaloneGCPath)
     return E_FAIL;
 #else
     HMODULE hMod = LoadStandaloneGc(standaloneGCName, standaloneGCPath);
+    g_gc_standalone_module = hMod;
     if (!hMod)
     {
         HRESULT err = GetLastError();
@@ -361,6 +373,128 @@ HRESULT InitializeDefaultGC()
     return initResult;
 }
 
+//------------------------------------------------------------------------------------------
+// Load reference barrier negotiation.
+//------------------------------------------------------------------------------------------
+
+// With GCForceLoadBarriers the state word permanently says that the heap may contain
+// forwarded objects, so every barrier executes the slow path, which only verifies the
+// reference it is given. This exercises the whole barrier pipeline (JIT expansion,
+// helper calls, GC info around them, ReadyToRun being disabled) with any GC.
+uint32_t s_gc_lrb_state_forced = GC_STATE_HAS_FORWARDED;
+bool s_gc_lrb_stats = false;
+LONG64 s_gc_lrb_slow_calls = 0;
+
+Object* LOCALGC_CALLCONV VerifyingLoadReferenceBarrierSlow(Object* obj)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+    STATIC_CONTRACT_MODE_COOPERATIVE;
+
+    if (s_gc_lrb_stats)
+    {
+        InterlockedIncrement64(&s_gc_lrb_slow_calls);
+    }
+
+    // The fast path filters out null. Any other value must be a well-formed object.
+    MethodTable* pMT = obj->GetGCSafeMethodTable();
+    if ((pMT == nullptr) || !pMT->SanityCheck())
+    {
+        EEPOLICY_HANDLE_FATAL_ERROR_WITH_MESSAGE(COR_E_EXECUTIONENGINE,
+            W("Load reference barrier: the loaded reference is not a valid object."));
+    }
+
+    return obj;
+}
+
+void PrintLoadReferenceBarrierStats()
+{
+    minipal_log_print_error("[GC] load reference barrier slow path calls: %lld\n",
+        (long long)VolatileLoad(&s_gc_lrb_slow_calls));
+}
+
+// Determines whether the loaded GC (or the GCForceLoadBarriers knob) requires a load
+// reference barrier and, if so, sets up g_gc_lrb_state / g_gc_lrb_slow and disables
+// everything that cannot honor the barrier. Called once, after the GC initialized.
+HRESULT InitializeLoadReferenceBarrier()
+{
+    LIMITED_METHOD_CONTRACT;
+
+    GcBarrierRequirements req = {};
+    req.Version = GC_BARRIER_REQUIREMENTS_VERSION;
+
+#ifdef FEATURE_STANDALONE_GC
+    if (g_gc_standalone_module != nullptr)
+    {
+        GC_GetBarrierRequirementsFunction getRequirements =
+            (GC_GetBarrierRequirementsFunction)GetProcAddress(g_gc_standalone_module, "GC_GetBarrierRequirements");
+        if (getRequirements != nullptr)
+        {
+            getRequirements(&req);
+        }
+    }
+#endif // FEATURE_STANDALONE_GC
+
+    if ((req.Flags & ~(uint32_t)GC_BARRIER_FLAG_LOAD_REFERENCE) != 0)
+    {
+        LOG((LF_GC, LL_FATALERROR, "GC requires unknown barriers (flags 0x%x)\n", req.Flags));
+        return E_FAIL;
+    }
+
+    if ((req.Flags & GC_BARRIER_FLAG_LOAD_REFERENCE) != 0)
+    {
+        if ((req.GcState == nullptr) || (req.LoadReferenceBarrierSlow == nullptr))
+        {
+            LOG((LF_GC, LL_FATALERROR, "GC requires a load reference barrier but did not provide its state or slow path\n"));
+            return E_FAIL;
+        }
+    }
+    else if (CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_GCForceLoadBarriers) != 0)
+    {
+        req.Flags = GC_BARRIER_FLAG_LOAD_REFERENCE;
+        req.GcState = &s_gc_lrb_state_forced;
+        req.LoadReferenceBarrierSlow = &VerifyingLoadReferenceBarrierSlow;
+        s_gc_lrb_stats = CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_GCLoadBarrierStats) != 0;
+    }
+
+    if ((req.Flags & GC_BARRIER_FLAG_LOAD_REFERENCE) == 0)
+    {
+        return S_OK;
+    }
+
+    // Every way of executing managed code must honor the barrier, or the heap is
+    // silently corrupted. Refuse to start instead.
+#if !defined(TARGET_AMD64) || !defined(TARGET_UNIX)
+    LOG((LF_GC, LL_FATALERROR, "Load reference barriers are only supported on linux-x64\n"));
+    return E_FAIL;
+#else
+#ifdef FEATURE_INTERPRETER
+    {
+        CLRConfigStringHolder interpreter(CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_Interpreter));
+        LPCWSTR interpreterValue = interpreter;
+        if ((interpreterValue != nullptr) && (interpreterValue[0] != W('\0')))
+        {
+            LOG((LF_GC, LL_FATALERROR, "Load reference barriers are not supported by the interpreter\n"));
+            return E_FAIL;
+        }
+    }
+#endif // FEATURE_INTERPRETER
+
+    // Precompiled code has no load reference barriers.
+    g_pConfig->DisableReadyToRun();
+
+    g_gc_lrb_state = req.GcState;
+    g_gc_lrb_slow = req.LoadReferenceBarrierSlow;
+
+    if (s_gc_lrb_stats)
+    {
+        atexit(PrintLoadReferenceBarrierStats);
+    }
+
+    return S_OK;
+#endif
+}
+
 } // anonymous namespace
 
 // Loads (if necessary) and initializes the GC. If using a standalone GC,
@@ -396,14 +530,22 @@ HRESULT GCHeapUtilities::LoadAndInitialize()
     LPCWSTR standaloneGCPath = Configuration::GetKnobStringValue(W("System.GC.Path"), CLRConfig::EXTERNAL_GCPath);
     g_gc_dac_vars.major_version_number = GC_INTERFACE_MAJOR_VERSION;
     g_gc_dac_vars.minor_version_number = GC_INTERFACE_MINOR_VERSION;
+    HRESULT hr;
     if (!standaloneGCName && !standaloneGCPath)
     {
-        return InitializeDefaultGC();
+        hr = InitializeDefaultGC();
     }
     else
     {
-        return LoadAndInitializeGC(standaloneGCName, standaloneGCPath);
+        hr = LoadAndInitializeGC(standaloneGCName, standaloneGCPath);
     }
+
+    if (SUCCEEDED(hr))
+    {
+        hr = InitializeLoadReferenceBarrier();
+    }
+
+    return hr;
 }
 
 void GCHeapUtilities::RecordEventStateChange(bool isPublicProvider, GCEventKeyword keywords, GCEventLevel level)

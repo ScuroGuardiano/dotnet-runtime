@@ -1260,6 +1260,19 @@ HCIMPL1_RAW(Object*, JIT_CheckObj, Object* obj)
 }
 HCIMPLEND_RAW
 
+/*********************************************************************/
+// Load reference barrier (CORINFO_HELP_LOAD_REF_BARRIER).
+// See docs/design/features/shenandoah-gc.md. The JIT only emits calls to this helper
+// when CORJIT_FLAG_GC_LOAD_BARRIERS is set, i.e. when the GC requires the barrier.
+// It never triggers a GC and never throws.
+HCIMPL1_RAW(Object*, JIT_LoadReferenceBarrier, Object* obj)
+{
+    FCALL_CONTRACT;
+
+    return GCHeapUtilities::LoadReferenceBarrier(obj);
+}
+HCIMPLEND_RAW
+
 static int loopChoice = 0;
 
 // This function supports a JIT mode in which we're debugging the mechanism for loop cloning.

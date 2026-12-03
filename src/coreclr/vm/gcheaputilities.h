@@ -170,6 +170,14 @@ extern "C" bool g_sw_ww_enabled_for_gc_heap;
 
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
+// Load reference barrier (LRB) state, see docs/design/features/shenandoah-gc.md.
+// g_gc_lrb_state always points at a valid word: the GC's state word when the GC
+// requires an LRB, otherwise a word that is permanently zero.
+// g_gc_lrb_slow is null when no LRB is required.
+typedef Object* (LOCALGC_CALLCONV *GcLoadReferenceBarrierSlowFn)(Object* obj);
+extern "C" volatile uint32_t* g_gc_lrb_state;
+extern "C" GcLoadReferenceBarrierSlowFn g_gc_lrb_slow;
+
 // g_gc_dac_vars is a structure of pointers to GC globals that the
 // DAC uses. It is not exposed directly to the DAC.
 extern GcDacVars g_gc_dac_vars;
@@ -324,6 +332,28 @@ public:
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
 #ifndef DACCESS_COMPILE
+    // Returns true if every object reference loaded from memory that may be the GC heap
+    // must go through the load reference barrier (CORINFO_HELP_LOAD_REF_BARRIER /
+    // GCHeapUtilities::LoadReferenceBarrier). Fixed after GC initialization.
+    inline static bool UseLoadReferenceBarrier()
+    {
+        LIMITED_METHOD_CONTRACT;
+        return g_gc_lrb_slow != nullptr;
+    }
+
+    // The load reference barrier for VM code: returns the canonical (to-space) copy of obj.
+    inline static Object* LoadReferenceBarrier(Object* obj)
+    {
+        LIMITED_METHOD_CONTRACT;
+
+        if ((obj != nullptr) && ((*g_gc_lrb_state & GC_STATE_HAS_FORWARDED) != 0))
+        {
+            return g_gc_lrb_slow(obj);
+        }
+
+        return obj;
+    }
+
     // Gets a pointer to the module that contains the GC.
     static PTR_VOID GetGCModuleBase();
 

@@ -4205,7 +4205,13 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 }
 #endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
 
-                if ((retType == TYP_REF) &&
+                if ((retType == TYP_REF) && compUseLoadRefBarriers())
+                {
+                    // The VM implementation applies the CAS barrier (and the load reference
+                    // barrier to the result) required by concurrently relocating GCs.
+                    break;
+                }
+                else if ((retType == TYP_REF) &&
                     (impStackTop(1).val->IsIntegralConst(0) || impStackTop(1).val->IsIconHandle(GTF_ICON_OBJ_HDL)))
                 {
                     // Intrinsify "object" overload in case of null or NonGC assignment
@@ -4247,7 +4253,12 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
                 }
 #endif // !defined(TARGET_XARCH) && !defined(TARGET_ARM64)
 
-                if ((retType == TYP_REF) &&
+                if ((retType == TYP_REF) && compUseLoadRefBarriers())
+                {
+                    // The previous value needs the load reference barrier; the VM implementation applies it.
+                    break;
+                }
+                else if ((retType == TYP_REF) &&
                     (impStackTop().val->IsIntegralConst(0) || impStackTop().val->IsIconHandle(GTF_ICON_OBJ_HDL)))
                 {
                     // Intrinsify "object" overload in case of null or NonGC assignment

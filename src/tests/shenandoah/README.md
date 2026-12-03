@@ -1,0 +1,38 @@
+# Testy forka Shenandoah (etap 1: infrastruktura barier)
+
+Plan: `docs/design/features/shenandoah-gc.md`.
+
+## Co jest testowane
+
+`LrbSmoke` — deterministyczny program ćwiczący wszystkie ścieżki, którymi referencja z heapu
+trafia do kodu zarządzanego, obsługiwane przez JIT (L1–L4): pola, tablice (też wielowymiarowe
+i kowariantne), kopie struktur z referencjami (heap→lokal, argumenty na stosie i w rejestrach,
+zwrot przez bufor, kopie przez `ref`), delegaty (zamknięte, closures, statyczne, multicast,
+wiele argumentów na stosie, kolejność NRE dla `null`), `Interlocked` na referencjach (w tym
+`null`, który JIT normalnie intrinsyfikuje), statyki i `[ThreadStatic]`, słabe referencje,
+`ConditionalWeakTable`, `GCHandle`, kolekcje/LINQ, async, wątki z presją alokacji.
+
+`run-smoke.sh` porównuje wynik z oficjalnym runtime w trybach:
+
+| tryb | co sprawdza |
+|---|---|
+| `fork-plain` | fork bez barier zachowuje się jak oryginał |
+| `fork-lrb` | `DOTNET_GCForceLoadBarriers=1`: każdy load przez LRB (weryfikujące MT), R2R wyłączone |
+| `fork-lrb-gcstress-gen0` | j.w. + bardzo częste GC (poprawność GC info wokół wywołań barier) |
+| `fork-lrb-fullopts` / `minopts` / `osr` | różne poziomy optymalizacji JIT |
+| `fork-lrb-server-gc` | Server GC |
+| `checked-jit-*` | Checked JIT (asserty), `JitStress`, losowe dzielenie drzew |
+
+## Budowanie i uruchamianie
+
+```bash
+# natywne VM + JIT (bez feedów dnceng i bez SDK)
+./src/coreclr/build-runtime.sh -x64 -release -component runtime -component jit
+./src/coreclr/build-runtime.sh -x64 -checked -component jit
+# test (dowolne SDK .NET 10, runtime 10.0.15 musi być zainstalowany)
+dotnet build -c Release src/tests/shenandoah/LrbSmoke -o /tmp/lrbsmoke
+src/tests/shenandoah/run-smoke.sh /opt/dotnet artifacts/bin/coreclr/linux.x64.Release /tmp/lrbsmoke/LrbSmoke.dll artifacts/bin/coreclr/linux.x64.Checked
+```
+
+Fork jest nakładany na oficjalny runtime **tej samej wersji** (10.0.15), więc
+`System.Private.CoreLib.dll` z paczki pasuje do VM.

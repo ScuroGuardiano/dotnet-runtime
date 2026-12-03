@@ -1,0 +1,2 @@
+<!-- Standalone test projects: do not import the repo-wide test infrastructure (Arcade). -->
+<Project />

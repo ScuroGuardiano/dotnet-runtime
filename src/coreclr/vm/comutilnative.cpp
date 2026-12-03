@@ -1519,7 +1519,9 @@ FCIMPL2(LPVOID,COMInterlocked::ExchangeObject, LPVOID*location, LPVOID value)
     Thread::ObjectRefAssign((OBJECTREF *)location);
 #endif
     ErectWriteBarrier((OBJECTREF*) location, ObjectToOBJECTREF((Object*) value));
-    return ret;
+
+    // The previous value was read from memory that may be the GC heap.
+    return GCHeapUtilities::LoadReferenceBarrier((Object*)ret);
 }
 FCIMPLEND
 
@@ -1529,13 +1531,46 @@ FCIMPL3(LPVOID,COMInterlocked::CompareExchangeObject, LPVOID *location, LPVOID v
 
     // <TODO>@todo: only set ref if is updated</TODO>
     LPVOID ret = InterlockedCompareExchangeT(location, value, comparand);
+
+    if (GCHeapUtilities::UseLoadReferenceBarrier())
+    {
+        // CAS barrier (docs/design/features/shenandoah-gc.md, "Bariera CAS"). With a
+        // concurrently relocating GC, *location may still hold a stale (from-space)
+        // reference to the very object comparand refers to (comparand, like every value
+        // the mutator holds, is canonical). A plain CAS would then fail although the
+        // values are logically equal, and the caller, comparing the barrier-resolved
+        // result with comparand, would even believe it succeeded. Heal the slot and retry.
+        while ((ret != comparand) && (ret != NULL) && (comparand != NULL))
+        {
+            LPVOID resolved = GCHeapUtilities::LoadReferenceBarrier((Object*)ret);
+            if (resolved != comparand)
+            {
+                // A genuine failure.
+                break;
+            }
+
+            if (InterlockedCompareExchangeT(location, comparand, ret) == ret)
+            {
+#ifdef _DEBUG
+                Thread::ObjectRefAssign((OBJECTREF *)location);
+#endif
+                ErectWriteBarrier((OBJECTREF*) location, ObjectToOBJECTREF((Object*) comparand));
+            }
+
+            ret = InterlockedCompareExchangeT(location, value, comparand);
+        }
+    }
+
     if (ret == comparand) {
 #ifdef _DEBUG
         Thread::ObjectRefAssign((OBJECTREF *)location);
 #endif
         ErectWriteBarrier((OBJECTREF*) location, ObjectToOBJECTREF((Object*) value));
+        return ret;
     }
-    return ret;
+
+    // The witness was read from memory that may be the GC heap.
+    return GCHeapUtilities::LoadReferenceBarrier((Object*)ret);
 }
 FCIMPLEND
 

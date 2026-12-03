@@ -4903,6 +4903,10 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
     // Expand stack allocated arrays
     DoPhase(this, PHASE_EXPAND_STACK_ARR, &Compiler::fgExpandStackArrayAllocations);
 
+    // Insert load reference barriers (GCs that relocate objects concurrently).
+    // Must stay after every HIR phase that can create loads of object references.
+    DoPhase(this, PHASE_INSERT_LOAD_REF_BARRIERS, &Compiler::fgInsertLoadReferenceBarriers);
+
     // Insert GC Polls
     DoPhase(this, PHASE_INSERT_GC_POLLS, &Compiler::fgInsertGCPolls);
 

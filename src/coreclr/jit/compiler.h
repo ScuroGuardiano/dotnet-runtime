@@ -6048,6 +6048,9 @@ public:
     PhaseStatus fgInsertGCPolls();
     BasicBlock* fgCreateGCPoll(GCPollType pollType, BasicBlock* block);
 
+    PhaseStatus fgInsertLoadReferenceBarriers();
+    void        fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum);
+
     BasicBlock* fgFirstBlockOfHandler(BasicBlock* block);
 
     FlowEdge* fgGetPredForBlock(BasicBlock* block, BasicBlock* blockPred);
@@ -10693,6 +10696,14 @@ public:
     bool compIsAsync() const
     {
         return opts.jitFlags->IsSet(JitFlags::JIT_FLAG_ASYNC);
+    }
+
+    // True if the GC relocates objects concurrently with managed code and every object
+    // reference loaded from memory that may be the GC heap must go through
+    // CORINFO_HELP_LOAD_REF_BARRIER (see loadrefbarriers.cpp).
+    bool compUseLoadRefBarriers() const
+    {
+        return opts.jitFlags->IsSet(JitFlags::JIT_FLAG_GC_LOAD_BARRIERS);
     }
 
     //------------------------------------------------------------------------

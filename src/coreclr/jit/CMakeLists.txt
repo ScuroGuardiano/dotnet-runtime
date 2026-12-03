@@ -143,6 +143,7 @@ set( JIT_SOURCES
   likelyclass.cpp
   lir.cpp
   liveness.cpp
+  loadrefbarriers.cpp
   loopcloning.cpp
   lower.cpp
   lsra.cpp

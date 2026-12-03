@@ -6240,6 +6240,42 @@ GenTree* Lowering::LowerDelegateInvoke(GenTreeCall* call)
 
     ContainCheckIndir(newThis->AsIndir());
 
+    if (comp->compUseLoadRefBarriers())
+    {
+        // The delegate instance was loaded from the (heap allocated) delegate object and
+        // may be a stale reference to a relocated object: pass it through the load
+        // reference barrier. The barrier is a call, so it must not be placed between the
+        // argument setup (GT_PUTARG_*) and the delegate call itself: insert it right after
+        // the load (which keeps the null reference exception after the evaluation of all
+        // arguments) and then move every GT_PUTARG_* node after it, as for CFG validation.
+        //
+        //   ..., newThisAddr, newThis, LRB(newThis), PUTARG(this, LRB), other PUTARGs, call
+        //
+        GenTree*     placeholder = comp->gtNewZeroConNode(TYP_REF);
+        GenTreeCall* barrier     = comp->gtNewHelperCallNode(CORINFO_HELP_LOAD_REF_BARRIER, TYP_REF, placeholder);
+        comp->fgMorphTree(barrier);
+
+        LIR::Range barrierRange = LIR::SeqTree(comp, barrier);
+        GenTree*   barrierFirst = barrierRange.FirstNode();
+        GenTree*   barrierLast  = barrierRange.LastNode();
+        BlockRange().InsertAfter(newThis, std::move(barrierRange));
+
+        LIR::Use placeholderUse;
+        bool     gotUse = BlockRange().TryGetUse(placeholder, &placeholderUse);
+        assert(gotUse);
+        placeholderUse.ReplaceWith(newThis);
+        if (barrierFirst == placeholder)
+        {
+            barrierFirst = placeholder->gtNext;
+        }
+        BlockRange().Remove(placeholder);
+
+        thisArgNode->AsOp()->gtOp1 = barrier;
+
+        LowerRange(barrierFirst, barrierLast);
+        MoveCFGCallArgs(call);
+    }
+
     // the control target is
     // [originalThis + firstTgtOffs]
 

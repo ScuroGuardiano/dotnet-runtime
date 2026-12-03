@@ -1782,6 +1782,15 @@ void HelperCallProperties::init()
                 mutatesHeap = true;
                 break;
 
+            // Load reference barrier: returns the canonical copy of the same logical object.
+            // It never throws and has no observable side effects, so it can be CSEd or removed
+            // if unused. It is still treated as a GC safe point (isNoGC stays false); the
+            // barrier itself never triggers a GC, but this keeps GC reporting conservative.
+            case CORINFO_HELP_LOAD_REF_BARRIER:
+                isPure  = true;
+                noThrow = true;
+                break;
+
             // Accessing fields (write)
             case CORINFO_HELP_ARRADDR_ST:
                 mutatesHeap = true;

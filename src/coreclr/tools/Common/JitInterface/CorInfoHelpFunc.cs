@@ -136,6 +136,10 @@ namespace Internal.JitInterface
         CORINFO_HELP_ASSIGN_BYREF,
         CORINFO_HELP_BULK_WRITEBARRIER,
 
+        /* GC load reference barrier */
+
+        CORINFO_HELP_LOAD_REF_BARRIER,
+
         /* Accessing fields */
 
         CORINFO_HELP_GETFIELDADDR,

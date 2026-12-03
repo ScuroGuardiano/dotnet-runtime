@@ -1177,4 +1177,55 @@ typedef HRESULT (LOCALGC_CALLCONV *GC_InitializeFunction)(
     /* Out */ GcDacVars*
 );
 
+// ---------------------------------------------------------------------------------------
+// Barrier requirements (optional standalone GC export "GC_GetBarrierRequirements").
+//
+// A GC that relocates objects concurrently with the mutator (e.g. Shenandoah-style
+// concurrent evacuation) needs the execution engine to apply a Load Reference Barrier
+// (LRB) to every object reference loaded from memory that may be the GC heap. A GC
+// that does not export GC_GetBarrierRequirements needs no such barrier; this keeps
+// every existing GC (including libclrgc) working unchanged.
+//
+// The EE calls GC_GetBarrierRequirements after GC_Initialize succeeded. The EE fills in
+// Version with GC_BARRIER_REQUIREMENTS_VERSION; the GC must not write past the fields
+// that exist in the version the EE passed in.
+// ---------------------------------------------------------------------------------------
+#define GC_BARRIER_REQUIREMENTS_VERSION 1
+
+// GcBarrierRequirements::Flags
+#define GC_BARRIER_FLAG_NONE           0x0
+#define GC_BARRIER_FLAG_LOAD_REFERENCE 0x1 // every heap reference load must go through LoadReferenceBarrierSlow
+                                           // whenever (*GcState & GC_STATE_HAS_FORWARDED) != 0
+
+// Bits of *GcBarrierRequirements::GcState. Written by the GC, read by barriers.
+#define GC_STATE_MARKING        0x1 // concurrent marking in progress
+#define GC_STATE_HAS_FORWARDED  0x2 // the heap may contain references to forwarded (from-space) objects
+#define GC_STATE_EVACUATION     0x4 // concurrent evacuation in progress
+#define GC_STATE_UPDATE_REFS    0x8 // concurrent reference updating in progress
+
+class Object;
+
+struct GcBarrierRequirements
+{
+    // In: the version of this structure the EE understands. Out: unchanged.
+    uint32_t Version;
+
+    // Out: GC_BARRIER_FLAG_* the GC requires.
+    uint32_t Flags;
+
+    // Out: address of the GC state word (GC_STATE_*). Must stay valid for the lifetime
+    // of the process. Required when Flags != GC_BARRIER_FLAG_NONE.
+    volatile uint32_t* GcState;
+
+    // Out: slow path of the load reference barrier. Given a non-null object reference
+    // read from memory, returns the canonical (to-space) copy of the object, evacuating
+    // it first if needed. Must be callable from any managed thread in cooperative mode.
+    // Must not trigger a GC and must not throw.
+    Object* (LOCALGC_CALLCONV *LoadReferenceBarrierSlow)(Object* obj);
+};
+
+typedef void (LOCALGC_CALLCONV *GC_GetBarrierRequirementsFunction)(
+    /* In/Out */ GcBarrierRequirements*
+);
+
 #endif // _GC_INTERFACE_H_
