@@ -71,10 +71,11 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 | L2 | kopie struktur z GC refami z heapu do lokali/argumentów/returnów (`GT_BLK`) | JIT, ta sama faza: kopia do temp + LRB każdego slotu GC |
 | L3 | `_target` delegata ładowany w `Lowering::LowerDelegateInvoke` | JIT, lowering: wywołanie LRB wstawione przed `PUTARG_*` |
 | L4 | `Interlocked.CompareExchange/Exchange` na `object` | JIT nie intrinsyfikuje (zawsze FCALL), VM: bariera CAS (§2.3) |
-| L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | asm VM: LRB wczytanej wartości |
+| L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | konstrukcyjnie: źródło CpObj to zawsze lokal po fazie LRB (`noway_assert` w codegen) |
 | L6 | kod C++ VM czytający pola obiektów (mirrory `object.h`, statyki, sync blocki, refleksja, …) | audyt VM, etap 4 |
 | L7 | kod prekompilowany (ReadyToRun) | **wyłączony** gdy LRB aktywne |
-| L8 | ręcznie pisane stuby asm czytające referencje | audyt per arch |
+| L8 | ręcznie pisane stuby asm czytające referencje | audyt linux-x64: brak (etap 2) |
+| L10 | nietypowane kopie masowe heap→stos/native (`Span<T>.CopyTo`, unbox `Nullable<T>`, `CopyValueClass`) | VM `InlinedMemmoveGCRefsHelper` → `GcBarrierRequirements::LoadReferenceBarrierBulkCopy` (GC zna układ obiektu źródłowego) |
 | L9 | runtime async (`CORJIT_FLAG_ASYNC`, faza po rationalize) | nieobsługiwane — odrzucane |
 
 Kopie *heap→heap* (memmove z referencjami, `ASSIGN_BYREF` do heapu, `MemberwiseClone`) mogą
@@ -144,7 +145,7 @@ Handle table: reuse `gchandletable.cpp` z istniejącego GC (kompilowane do nasze
 |---|---|---|
 | **1** | Infrastruktura barier: flaga JIT, helper `CORINFO_HELP_LOAD_REF_BARRIER`, faza JIT (L1–L4), negocjacja GC↔EE, wyłączenie R2R, tryb `DOTNET_GCForceLoadBarriers=1` (LRB weryfikujące z klasycznym GC) | testy na oficjalnym 10.0.15 z podmienionym `libcoreclr`/`libclrjit`: zielone, licznik LRB > 0, brak różnic wyników; stress GC (`GCgen0size`) |
 | 2 | L5 (asm), L8 audyt stubów linux-x64, bariera CAS w FCALL | j.w. + testy wielowątkowe CAS |
-| 3 | `libclrgcshen.so`: regiony, alokacja, **STW** mark-compact przez ewakuację (Degenerated-only) | aplikacje testowe działają na nowym GC |
+| 3 | `libclrgcshen.so`: regiony, alokacja, pauza 1 (STW mark + ewakuacja cset + korzenie), okno z `HAS_FORWARDED` (mutator przez LRB), pauza 2 (STW update-refs + weryfikacja korzeni) | aplikacje testowe działają na nowym GC |
 | 4 | Audyt C++ VM (L6) + tryb weryfikacyjny: „poison from-space" (MT from-space → trujące MT, każde użycie bez LRB = natychmiastowy crash) | stress z ewakuacją w każdym cyklu |
 | 5 | Współbieżny marking (write-watch), współbieżna ewakuacja, update-refs | pauzy niezależne od heapu na benchmarkach |
 | 6 | Heurystyki (adaptive/static/aggressive/compact), pacing, degenerated/full fallback, ETW/EventPipe | |
@@ -186,8 +187,50 @@ Ograniczenie tej weryfikacji: z klasycznym GC bariera jest tożsamością, więc
 **nie psuje** kodu (GC info, rejestry, kolejność wyjątków), ale nie dowodzą **kompletności** (brak pominiętych loadów).
 Kompletność sprawdzi tryb „poison from-space" w etapie 4.
 
-### Następne kroki (etap 2)
-- L5: `JIT_ByRefWriteBarrier` (amd64 asm) — LRB wartości kopiowanej, gdy cel nie leży w heapie.
-- L8: audyt stubów asm linux-x64 czytających referencje.
-- Bulk move (`InlinedBulkMoveWithWriteBarrier`) do celu poza heapem (stos) — wymaga LRB per slot.
-- Testy wielowątkowe bariery CAS z GC, który faktycznie przesuwa obiekty.
+
+### Etap 2 — ukończony
+- **L5** (`JIT_ByRefWriteBarrier`): zamknięte konstrukcyjnie, bez zmian w asm. Faza LRB zamienia
+  każdy load struktury spod adresu, który nie jest adresem lokala, na kopię do tempa, więc źródłem
+  `CpObj` jest zawsze lokal. Pilnuje tego `noway_assert` w `genCodeForCpObj` (xarch): naruszenie
+  oznacza nieudaną kompilację, a nie cichą kopię nieaktualnych referencji. Na linux-x64 stub jest
+  wołany tylko z kodu JIT.
+- **L8** (stuby asm linux-x64): przejrzane wszystkie `vm/amd64/*.S`. Żaden stub nie przekazuje do
+  kodu zarządzanego referencji wczytanej z heapu.
+  - Dispatch czyta tylko MethodTable obiektów, a te zawsze są to-space.
+  - `DynamicHelper_ReturnIndirConst` służy wyłącznie R2R, które jest wyłączone.
+  - `Load_*`/`Store_*` należą do interpretera, który jest odrzucany.
+  - Statyki zwracają byrefy, z których JIT czyta z LRB.
+- **L10 (nowe): nietypowane kopie masowe heap → stos/pamięć natywna.** Dotyczy
+  `Buffer.Memmove<T>` (`Span<T>.CopyTo`, `List<T>.CopyTo`), rozpakowania `Nullable<T>` w
+  `CastHelpers` i `CopyValueClass` w VM. Wszystkie te ścieżki przechodzą przez
+  `InlinedMemmoveGCRefsHelper`, które nie zna typu, a w skopiowanym obszarze mogą być i referencje,
+  i zwykłe liczby.
+  - Nowe pole `GcBarrierRequirements::LoadReferenceBarrierBulkCopy(dest, src, len)` jest wołane,
+    gdy cel leży poza heapem, źródło w heapie, a stan ma `HAS_FORWARDED`.
+  - GC znajduje obiekt zawierający `src` i nakłada LRB na sloty celu odpowiadające slotom
+    referencji. Walker GCDesc jest w `gc/gcdescenum.h`.
+  - Wymaganie: znajdowanie obiektu musi być bezpieczne współbieżnie z alokacją (§3.4).
+  - Kopie heap → heap nie potrzebują bariery (§2.2).
+  - W trybie `GCForceLoadBarriers` stockowy GC nie umie bezpiecznie znaleźć obiektu poza pauzą,
+    więc bariera tylko liczy wywołania.
+- **CAS:** nowy test `cas-contention` (4 wątki, 20k CAS, `GC.Collect(0)` co 1024 iteracje) sprawdza
+  niezmiennik „liczba sukcesów = suma inkrementów".
+- **Testy:** nowy test `bulk-copies`; 15/15 trybów `run-smoke.sh` zielonych, około 9,1M wywołań
+  LRB i 9 kopii masowych poza heap na przebieg.
+
+### Następne kroki (etap 3)
+`libclrgcshen.so`. Bariera ma działać z mutatorem już w etapie 3, więc cykl ma dwie pauzy:
+1. **Pauza 1 (STW):**
+   - mark z korzeni, finalizacja, weak/dependent handles, sync blocki;
+   - „coalesce & fill" martwych zakresów obiektami free;
+   - wybór cset (regiony bez pinów, z dużą ilością śmieci) i ewakuacja wszystkich żywych obiektów cset;
+   - aktualizacja korzeni (stosy, handle, kolejka finalizacji);
+   - start mutatora z `HAS_FORWARDED`.
+2. **Okno:** heap zawiera wskaźniki from-space, każdy load przechodzi przez LRB, które tylko
+   rozwiązuje forwarding.
+3. **Pauza 2 (STW, update-refs):**
+   - przejście po wszystkich obiektach poza cset i poprawienie slotów;
+   - weryfikacja, że żaden korzeń nie wskazuje w cset (wykrywa pominięte LRB);
+   - zwolnienie cset i wyczyszczenie `HAS_FORWARDED`.
+
+Etap 5 zamienia wnętrza pauz na pracę współbieżną.

@@ -1,4 +1,4 @@
-# Testy forka Shenandoah (etap 1: infrastruktura barier)
+# Testy forka Shenandoah
 
 Plan: `docs/design/features/shenandoah-gc.md`.
 
@@ -10,7 +10,9 @@ i kowariantne), kopie struktur z referencjami (heap→lokal, argumenty na stosie
 zwrot przez bufor, kopie przez `ref`), delegaty (zamknięte, closures, statyczne, multicast,
 wiele argumentów na stosie, kolejność NRE dla `null`), `Interlocked` na referencjach (w tym
 `null`, który JIT normalnie intrinsyfikuje), statyki i `[ThreadStatic]`, słabe referencje,
-`ConditionalWeakTable`, `GCHandle`, kolekcje/LINQ, async, wątki z presją alokacji.
+`ConditionalWeakTable`, `GCHandle`, kolekcje/LINQ, async, wątki z presją alokacji, nietypowane
+kopie masowe heap→stos (`Span<T>.CopyTo`, `List<T>.CopyTo`, unbox `Nullable<T>`) oraz CAS pod
+kontencją z GC.
 
 `run-smoke.sh` porównuje wynik z oficjalnym runtime w trybach:
 

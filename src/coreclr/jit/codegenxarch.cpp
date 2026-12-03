@@ -4350,6 +4350,12 @@ void CodeGen::genCodeForCpObj(GenTreeBlk* cpObjNode)
         GenTree* srcAddr = source->gtGetOp1();
         srcAddrType      = srcAddr->TypeGet();
 
+        // With load reference barriers every struct load from memory that may be the
+        // GC heap was replaced by a load from a local temp (fgInsertLoadReferenceBarriers),
+        // so CORINFO_HELP_ASSIGN_BYREF never copies a reference that needs the barrier.
+        // Its stub has no barrier: fail the compilation rather than copy stale references.
+        noway_assert(!compiler->compUseLoadRefBarriers() || srcAddr->OperIs(GT_LCL_ADDR));
+
 #ifdef DEBUG
         GenTree* actualSrcAddr    = srcAddr->gtSkipReloadOrCopy();
         GenTree* actualDstAddr    = dstAddr->gtSkipReloadOrCopy();

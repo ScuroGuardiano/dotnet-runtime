@@ -1222,6 +1222,18 @@ struct GcBarrierRequirements
     // it first if needed. Must be callable from any managed thread in cooperative mode.
     // Must not trigger a GC and must not throw.
     Object* (LOCALGC_CALLCONV *LoadReferenceBarrierSlow)(Object* obj);
+
+    // Out: load reference barrier for bulk copies. Called after 'len' bytes were copied
+    // with a GC-safe (pointer-atomic) copy from 'src', an interior pointer into a live
+    // object in the GC heap ([g_lowest_address, g_highest_address)), to 'dest', memory
+    // outside of the GC heap (the stack or native memory), whenever
+    // (*GcState & GC_STATE_HAS_FORWARDED) != 0. The caller does not know which of the
+    // copied words are object references (the copy is untyped, e.g. Span<T>.CopyTo or
+    // unboxing a Nullable<T>), so the GC finds the object that contains 'src' and
+    // applies the load reference barrier to the words of 'dest' that correspond to its
+    // object reference slots. Must be callable concurrently with allocation on other
+    // threads. Same restrictions as LoadReferenceBarrierSlow.
+    void (LOCALGC_CALLCONV *LoadReferenceBarrierBulkCopy)(void* dest, const void* src, size_t len);
 };
 
 typedef void (LOCALGC_CALLCONV *GC_GetBarrierRequirementsFunction)(

@@ -40,6 +40,8 @@ static class Program
             Run("async", () => Async.Run().GetAwaiter().GetResult());
             Run("threads", Threads.Run);
             Run("unsafe", UnsafeLoads.Run);
+            Run("bulk-copies", BulkCopies.Run);
+            Run("cas-contention", CasContention.Run);
         }
 
         Console.WriteLine(s_failures == 0 ? "PASS" : $"FAILURES: {s_failures}");
@@ -433,6 +435,106 @@ static class Program
             foreach (Thread th in threads) th.Join();
             foreach (long r in results) total += r;
             return total;
+        }
+    }
+
+
+    // Untyped GC-safe bulk copies from the heap to the stack (the VM's bulk copy barrier):
+    // Span<T>.CopyTo, Array.Copy-like paths, Nullable<T> unboxing, List<T>.CopyTo.
+    [InlineArray(8)]
+    struct EightPairs { CopyPair _e0; }
+
+    [InlineArray(3)]
+    struct ThreeObjects { object? _e0; }
+
+    struct CopyPair
+    {
+        public string Name;
+        public long Number;
+        public Node? Node;
+    }
+
+    static class BulkCopies
+    {
+        public static long Run()
+        {
+            long sum = 0;
+            var heapPairs = new CopyPair[8];
+            for (int i = 0; i < heapPairs.Length; i++)
+                heapPairs[i] = new CopyPair { Name = "p" + i, Number = i, Node = new Node("n" + i, i * 10) };
+
+            // Heap array -> stack inline array.
+            EightPairs onStack = default;
+            heapPairs.AsSpan().CopyTo(onStack);
+            GC.Collect();
+            foreach (ref readonly CopyPair p in (ReadOnlySpan<CopyPair>)onStack)
+                sum += p.Name.Length + p.Number + p.Node!.Value;
+
+            // Heap array of references -> stackalloc'd span of references (via InlineArray).
+            var objs = new object?[] { "abc", new Node("x", 7), "de" };
+            ThreeObjects stackObjsStorage = default;
+            Span<object?> stackObjs = stackObjsStorage;
+            objs.AsSpan().CopyTo(stackObjs);
+            GC.Collect();
+            sum += ((string)stackObjs[0]!).Length + ((Node)stackObjs[1]!).Value + ((string)stackObjs[2]!).Length;
+
+            // List<T>.CopyTo into a stack span; overlapping copy within the heap.
+            var list = new List<CopyPair>(heapPairs);
+            EightPairs fromList = default;
+            list.CopyTo(fromList);
+            sum += fromList[7].Node!.Value;
+            Array.Copy(heapPairs, 0, heapPairs, 1, 7);
+            sum += heapPairs[1].Name.Length + heapPairs[7].Node!.Value;
+
+            // Nullable<T> unboxing of a struct with references, to the stack.
+            object boxed = new CopyPair { Name = "boxed", Number = 3, Node = new Node("b", 4) };
+            CopyPair? unboxed = (CopyPair?)boxed;
+            GC.Collect();
+            sum += unboxed!.Value.Name.Length + unboxed.Value.Number + unboxed.Value.Node!.Value;
+            object boxedKv = new KeyValuePair<string, object>("k", "v");
+            var kv = (KeyValuePair<string, object>?)boxedKv;
+            sum += kv!.Value.Key.Length + ((string)kv.Value.Value).Length;
+            return sum;
+        }
+    }
+
+    // Interlocked.CompareExchange on references under contention, with GCs in between:
+    // exercises the VM's CAS barrier loop with mixed success and failure.
+    static class CasContention
+    {
+        sealed class Cell { public object? Value; }
+
+        public static long Run()
+        {
+            var cells = new Cell[16];
+            for (int i = 0; i < cells.Length; i++) cells[i] = new Cell { Value = new Node("c", 0) };
+            long successes = 0;
+            var threads = new Thread[4];
+            for (int t = 0; t < threads.Length; t++)
+            {
+                threads[t] = new Thread(() =>
+                {
+                    long local = 0;
+                    for (int i = 0; i < 20000; i++)
+                    {
+                        Cell cell = cells[i % cells.Length];
+                        object? seen = Volatile.Read(ref cell.Value);
+                        var next = new Node("c", ((Node)seen!).Value + 1);
+                        if (Interlocked.CompareExchange(ref cell.Value, next, seen) == seen) local++;
+                        if ((i & 1023) == 0) GC.Collect(0);
+                    }
+                    Interlocked.Add(ref successes, local);
+                });
+                threads[t].Start();
+            }
+            foreach (Thread th in threads) th.Join();
+
+            long total = 0;
+            foreach (Cell c in cells) total += ((Node)c.Value!).Value;
+            // Every successful CAS increments exactly one counter by one.
+            Expect(total == successes, "CAS successes match counter increments");
+            Expect(successes > 0, "some CAS succeeded");
+            return 1;
         }
     }
 

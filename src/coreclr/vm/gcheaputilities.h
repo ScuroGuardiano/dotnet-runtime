@@ -177,6 +177,8 @@ extern "C" bool g_sw_ww_enabled_for_gc_heap;
 typedef Object* (LOCALGC_CALLCONV *GcLoadReferenceBarrierSlowFn)(Object* obj);
 extern "C" volatile uint32_t* g_gc_lrb_state;
 extern "C" GcLoadReferenceBarrierSlowFn g_gc_lrb_slow;
+typedef void (LOCALGC_CALLCONV *GcLoadReferenceBarrierBulkCopyFn)(void* dest, const void* src, size_t len);
+extern "C" GcLoadReferenceBarrierBulkCopyFn g_gc_lrb_bulk_copy;
 
 // g_gc_dac_vars is a structure of pointers to GC globals that the
 // DAC uses. It is not exposed directly to the DAC.
@@ -352,6 +354,24 @@ public:
         }
 
         return obj;
+    }
+
+    // The load reference barrier for an untyped GC-safe bulk copy (see
+    // GcBarrierRequirements::LoadReferenceBarrierBulkCopy). Must be called after
+    // every copy of memory that may contain object references from the GC heap to
+    // memory outside of it. Copies into the heap need no barrier: the heap may contain
+    // references to forwarded objects, the GC fixes them up.
+    inline static void LoadReferenceBarrierAfterBulkCopy(void* dest, const void* src, size_t len)
+    {
+        LIMITED_METHOD_CONTRACT;
+
+        if ((g_gc_lrb_slow != nullptr) &&
+            ((*g_gc_lrb_state & GC_STATE_HAS_FORWARDED) != 0) &&
+            ((uint8_t*)dest < g_lowest_address || (uint8_t*)dest >= g_highest_address) &&
+            ((uint8_t*)src >= g_lowest_address && (uint8_t*)src < g_highest_address))
+        {
+            g_gc_lrb_bulk_copy(dest, src, len);
+        }
     }
 
     // Gets a pointer to the module that contains the GC.

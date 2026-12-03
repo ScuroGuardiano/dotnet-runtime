@@ -71,6 +71,7 @@ PTR_VOID g_gc_module_base;
 static uint32_t s_gc_lrb_state_none = 0;
 volatile uint32_t* g_gc_lrb_state = &s_gc_lrb_state_none;
 GcLoadReferenceBarrierSlowFn g_gc_lrb_slow = nullptr;
+GcLoadReferenceBarrierBulkCopyFn g_gc_lrb_bulk_copy = nullptr;
 
 bool GCHeapUtilities::s_useThreadAllocationContexts;
 
@@ -384,6 +385,7 @@ HRESULT InitializeDefaultGC()
 uint32_t s_gc_lrb_state_forced = GC_STATE_HAS_FORWARDED;
 bool s_gc_lrb_stats = false;
 LONG64 s_gc_lrb_slow_calls = 0;
+LONG64 s_gc_lrb_bulk_copy_calls = 0;
 
 Object* LOCALGC_CALLCONV VerifyingLoadReferenceBarrierSlow(Object* obj)
 {
@@ -407,10 +409,25 @@ Object* LOCALGC_CALLCONV VerifyingLoadReferenceBarrierSlow(Object* obj)
     return obj;
 }
 
+// The stock GC cannot find the object containing an interior pointer while other
+// threads allocate, so with GCForceLoadBarriers the bulk copy barrier only counts the
+// copies that a real load reference barrier GC would have to fix up.
+void LOCALGC_CALLCONV CountingLoadReferenceBarrierBulkCopy(void* dest, const void* src, size_t len)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+    STATIC_CONTRACT_MODE_COOPERATIVE;
+
+    if (s_gc_lrb_stats)
+    {
+        InterlockedIncrement64(&s_gc_lrb_bulk_copy_calls);
+    }
+}
+
 void PrintLoadReferenceBarrierStats()
 {
-    minipal_log_print_error("[GC] load reference barrier slow path calls: %lld\n",
-        (long long)VolatileLoad(&s_gc_lrb_slow_calls));
+    minipal_log_print_error("[GC] load reference barrier slow path calls: %lld, bulk copies to non-heap memory: %lld\n",
+        (long long)VolatileLoad(&s_gc_lrb_slow_calls), (long long)VolatileLoad(&s_gc_lrb_bulk_copy_calls));
 }
 
 // Determines whether the loaded GC (or the GCForceLoadBarriers knob) requires a load
@@ -443,9 +460,10 @@ HRESULT InitializeLoadReferenceBarrier()
 
     if ((req.Flags & GC_BARRIER_FLAG_LOAD_REFERENCE) != 0)
     {
-        if ((req.GcState == nullptr) || (req.LoadReferenceBarrierSlow == nullptr))
+        if ((req.GcState == nullptr) || (req.LoadReferenceBarrierSlow == nullptr) ||
+            (req.LoadReferenceBarrierBulkCopy == nullptr))
         {
-            LOG((LF_GC, LL_FATALERROR, "GC requires a load reference barrier but did not provide its state or slow path\n"));
+            LOG((LF_GC, LL_FATALERROR, "GC requires a load reference barrier but did not provide its state or slow paths\n"));
             return E_FAIL;
         }
     }
@@ -454,6 +472,7 @@ HRESULT InitializeLoadReferenceBarrier()
         req.Flags = GC_BARRIER_FLAG_LOAD_REFERENCE;
         req.GcState = &s_gc_lrb_state_forced;
         req.LoadReferenceBarrierSlow = &VerifyingLoadReferenceBarrierSlow;
+        req.LoadReferenceBarrierBulkCopy = &CountingLoadReferenceBarrierBulkCopy;
         s_gc_lrb_stats = CLRConfig::GetConfigValue(CLRConfig::EXTERNAL_GCLoadBarrierStats) != 0;
     }
 
@@ -485,6 +504,7 @@ HRESULT InitializeLoadReferenceBarrier()
 
     g_gc_lrb_state = req.GcState;
     g_gc_lrb_slow = req.LoadReferenceBarrierSlow;
+    g_gc_lrb_bulk_copy = req.LoadReferenceBarrierBulkCopy;
 
     if (s_gc_lrb_stats)
     {
