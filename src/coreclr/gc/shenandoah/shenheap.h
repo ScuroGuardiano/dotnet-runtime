@@ -4,16 +4,22 @@
 // Shenandoah-style region based GC for CoreCLR (libclrgcshen).
 // Design and stages: docs/design/features/shenandoah-gc.md.
 //
-// Stage 3 cycle:
-//   pause 1 (STW): mark from roots, weak references and finalization, fill dead space,
-//                  select the collection set (cset), evacuate every live cset object
-//                  (forwarding pointer in its MethodTable slot), update the roots;
-//                  the mutator then resumes with GC_STATE_HAS_FORWARDED set.
-//   window:        the heap may contain references to forwarded (from-space) objects;
-//                  every reference the mutator loads goes through the load reference
-//                  barrier, which returns the to-space copy.
-//   pause 2 (STW): update every reference in the heap and in the roots, free the cset,
-//                  clear GC_STATE_HAS_FORWARDED.
+// Concurrent cycle (GCShenConcurrent=1, needs the barriers of the forked runtime):
+//   init mark (STW):          markTams = top, scan the roots, enable the software write watch.
+//   concurrent mark:          trace from the roots; rescan the pages the mutator dirtied.
+//   final mark (STW):         trace the objects allocated during marking, the dirty pages and
+//                             the roots again; weak references and finalization; select the
+//                             collection set (cset), evacuate the objects the roots refer to and
+//                             update the roots; the load reference barrier now evacuates too.
+//   concurrent evacuation:    copy every live cset object (forwarding pointer in its
+//                             MethodTable slot, installed with a CAS: the mutator may race).
+//   concurrent coalescing:    fill the dead space of the other regions with free objects.
+//   init update refs (STW):   end evacuation; record the top of every region.
+//   concurrent update refs:   update every heap reference to the cset (CAS: the mutator may
+//                             store to the same field).
+//   final update refs (STW):  update the roots, free the cset.
+//   concurrent reset:         clear the marking bitmap for the next cycle.
+// Without GCShenConcurrent (or without the barriers) the same phases run in a single pause.
 
 #ifndef __SHENHEAP_H__
 #define __SHENHEAP_H__
@@ -73,19 +79,30 @@ public:
 struct Region
 {
     uint8_t*   start;            // region base; the first object starts at start + ObjHeaderSize
-    uint8_t*   top;              // end of the parseable objects
-    uint8_t*   tams;             // top at (last) mark start: [start, tams) has mark bits
-    size_t     liveBytes;        // bytes of marked objects (last marking)
+    uint8_t*   top;              // end of the parseable objects (bumped with a CAS in the
+                                 // evacuation regions)
+    uint8_t*   tams;             // top at the end of the last finished marking: the complete
+                                 // bitmap has the marks of [start, tams)
+    uint8_t*   markTams;         // top when the marking in progress started: the objects at
+                                 // or above it were allocated during marking (implicitly live)
+    uint8_t*   updateWatermark;  // top at init update refs: [start, updateWatermark) is updated
+    size_t     liveBytes;        // bytes of marked objects (marking in progress or last one)
     uint32_t   humongousCount;   // HumongousStart: number of regions of the object
-    RegionKind kind;
+    RegionKind kind;             // written last when a region is (re)initialized; read with
+                                 // VolatileLoad by concurrent readers
     bool       committed;
     bool       everUsed;         // false: memory is fresh from the OS (all zero)
     bool       inCset;
-    bool       pinnedThisCycle;  // contains an object pinned by a root in the last marking
+    bool       pinnedThisCycle;  // contains an object pinned by a root at the last final mark
     bool       isAllocRegion;    // currently a mutator/pinned/evacuation allocation region
+    bool       isEvacRegion;     // receives evacuated objects in the current cycle
+    bool       needsCoalesce;    // the dead space of [start, tams) still has to be filled
+    bool       needsUpdate;      // the references of [start, updateWatermark) still have to
+                                 // be updated
+    bool       bitmapsDirty;     // free region whose bitmaps may still have marks
 
-    // Starts (offsets from start) of the allocation chunks handed out since tams,
-    // in increasing order. Objects in a chunk are contiguous from its start. Used to
+    // Starts (offsets from start) of the allocation chunks handed out since tams (or
+    // earlier), in increasing order. Objects in a chunk are contiguous from its start. Used to
     // find the object containing an address while other threads allocate.
     uint32_t*  chunkStarts;
     volatile uint32_t chunkCount;
