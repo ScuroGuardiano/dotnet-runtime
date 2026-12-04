@@ -50,7 +50,7 @@ run_mode() {
         tail -20 "$err"
         failed=1
     else
-        echo "ok    $name $(grep -h 'load reference barrier' "$err" || true)$(grep -h '^\[shenandoah\] cycles' "$err" | cut -d, -f1,3,4 || true)"
+        echo "ok    $name $(grep -h '^\[GC\] load reference barrier' "$err" || true)$(grep -h '^\[shenandoah\] cycles' "$err" | cut -d, -f1,3,4 || true)"
     fi
 }
 
