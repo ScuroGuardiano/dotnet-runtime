@@ -24,6 +24,7 @@
 #include "objecthandle.h"
 #include "handletable.h"
 #include "gceventstatus.h"
+#include "softwarewritewatch.h"
 #include "shenheap.h"
 
 #ifndef HOST_64BIT
@@ -57,24 +58,37 @@ static int64_t GetConfig(const char* key, int64_t defaultValue)
 
 struct Config
 {
-    // Leave the mutator running between the two pauses (exercises the load reference
-    // barrier). 0: complete every cycle in a single pause (no barriers are requested).
-    bool     concurrentWindow;
-    // Close the window after this many milliseconds (control thread)...
-    uint32_t windowMs;
-    // ...or after this fraction (1/n) of the allocation budget was allocated.
-    uint32_t windowBudgetDivisor;
+    // Run the cycles concurrently with the mutator: concurrent marking (software write
+    // watch), concurrent evacuation (the load reference barrier evacuates too) and
+    // concurrent reference updating, on the control thread. Needs the barriers, i.e. the
+    // forked runtime. 0: every cycle runs in a single pause on the thread that triggers it.
+    bool     concurrent;
+    // Concurrent mode: mark in a single pause; evacuation and reference updating stay
+    // concurrent (isolates concurrent marking problems).
+    bool     stwMark;
+    // Concurrent mode: GC.Collect waits for a full concurrent cycle instead of running a
+    // stop-the-world one.
+    bool     inducedConcurrent;
+    // Concurrent mode: start the next cycle as soon as the previous one ends (stress).
+    bool     continuous;
+    // Concurrent mode: sleep this many milliseconds before each concurrent phase and yield
+    // often during the phases (stress: the mutator runs longer in every phase).
+    uint32_t phaseDelayMs;
     // Regions with at least this percentage of garbage are evacuated.
     uint32_t garbagePercent;
     // Evacuate every region that has any garbage (stress).
     bool     aggressive;
-    // Verify the heap after each pause, and fail fast if a root refers to a forwarded
-    // object at pause 2 (a missed load reference barrier).
+    // Verify the heap at the start and at the end of each cycle, the marking (every object
+    // a marked object refers to is marked) and the from-space copies (poisoned when they
+    // are evacuated, so that a use of a stale reference faults or is detected).
     bool     verify;
-    // GCShenVerify=2: also report the stack roots that still refer to from-space at pause 2.
+    // GCShenVerify=2: also report the stack roots that still refer to from-space at final
+    // update refs.
     bool     reportStaleRoots;
     // Print statistics at exit (stderr).
     bool     stats;
+    // Log the cycles and their phases (stderr).
+    bool     trace;
     // Minimum allocation budget between cycles, in bytes.
     size_t   minBudget;
 };
@@ -82,60 +96,75 @@ struct Config
 static Config g_config;
 
 // Set when the EE asked for the barrier requirements (GC_GetBarrierRequirements). A runtime
-// that does not know about the export never installs the barriers, so the concurrent
-// window must stay closed there, whatever the configuration says.
+// that does not know about the export never installs the barriers, so the cycles must not
+// run concurrently there, whatever the configuration says.
 static bool g_barrierRequirementsQueried;
 
 // Statistics (GCShenStats=1). The barrier counters are only updated when enabled.
 struct Stats
 {
-    volatile int64_t cycles;            // pause 1
-    volatile int64_t windowsClosed;     // pause 2 (update references), with or without a window
+    volatile int64_t cycles;
+    volatile int64_t concurrentCycles;   // started as concurrent cycles
+    volatile int64_t degeneratedCycles;  // concurrent cycles finished in a pause
+    volatile int64_t updateRefsPhases;
     volatile int64_t csetRegions;
     volatile int64_t evacuatedBytes;
-    volatile int64_t freedRegions;      // dead at marking + cset
+    volatile int64_t mutatorEvacuations; // objects evacuated by the load reference barrier
+    volatile int64_t evacuationRaces;    // copies discarded because another thread won
+    volatile int64_t freedRegions;       // dead at marking + cset
+    volatile int64_t precleanedPages;    // dirty pages rescanned during concurrent marking
+    volatile int64_t finalMarkPages;     // dirty pages rescanned at final mark
+    volatile int64_t allocationStalls;   // allocations that waited for the running cycle
     volatile int64_t lrbSlowCalls;
-    volatile int64_t lrbForwarded;      // slow path calls that returned a forwardee
+    volatile int64_t lrbForwarded;       // slow path calls that returned a forwardee
     volatile int64_t bulkCopies;
-    volatile int64_t bulkCopyFixups;    // references fixed by the bulk copy barrier
-    volatile int64_t staleRootsAtPause2;
+    volatile int64_t bulkCopyFixups;     // references fixed by the bulk copy barrier
+    volatile int64_t staleRoots;         // roots still referring to from-space at final update refs
+    volatile int64_t pauses;
     volatile int64_t totalPauseUs;
     volatile int64_t maxPauseUs;
 };
 
 static Stats g_stats;
 
-// The MethodDesc of the frame of the last stale root found at pause 2 (for debuggers).
+// The MethodDesc of the frame of the last stale root found at final update refs (for debuggers).
 void* volatile g_lastStaleRootMethod;
 
 static void PrintStats()
 {
     fprintf(stderr,
-        "[shenandoah] cycles: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
-        "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots at pause 2: %lld\n"
-        "[shenandoah] total pause: %lld us, max pause: %lld us\n",
-        (long long)g_stats.cycles, (long long)g_stats.windowsClosed, (long long)g_stats.csetRegions,
+        "[shenandoah] cycles: %lld, concurrent: %lld, degenerated: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
+        "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, allocation stalls: %lld\n"
+        "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots: %lld\n"
+        "[shenandoah] pauses: %lld, total pause: %lld us, max pause: %lld us\n",
+        (long long)g_stats.cycles, (long long)g_stats.concurrentCycles, (long long)g_stats.degeneratedCycles,
+        (long long)g_stats.updateRefsPhases, (long long)g_stats.csetRegions,
         (long long)(g_stats.evacuatedBytes / 1024), (long long)g_stats.freedRegions,
+        (long long)g_stats.mutatorEvacuations, (long long)g_stats.evacuationRaces,
+        (long long)g_stats.precleanedPages, (long long)g_stats.finalMarkPages, (long long)g_stats.allocationStalls,
         (long long)g_stats.lrbSlowCalls, (long long)g_stats.lrbForwarded,
-        (long long)g_stats.bulkCopies, (long long)g_stats.bulkCopyFixups, (long long)g_stats.staleRootsAtPause2,
-        (long long)g_stats.totalPauseUs, (long long)g_stats.maxPauseUs);
+        (long long)g_stats.bulkCopies, (long long)g_stats.bulkCopyFixups, (long long)g_stats.staleRoots,
+        (long long)g_stats.pauses, (long long)g_stats.totalPauseUs, (long long)g_stats.maxPauseUs);
 }
 
 // Called from GC_Initialize: the EE asks for the barrier requirements before it calls
 // IGCHeap::Initialize.
 static void LoadConfig()
 {
-    // Off by default until the VM no longer reads heap references without the barrier
-    // (docs/design/features/shenandoah-gc.md, L6).
-    g_config.concurrentWindow = GetConfig("GCShenConcurrentWindow", 0) != 0;
-    g_config.windowMs = (uint32_t)max((int64_t)1, GetConfig("GCShenWindowMs", 2));
-    g_config.windowBudgetDivisor = (uint32_t)max((int64_t)1, GetConfig("GCShenWindowBudgetDivisor", 4));
+    // GCShenConcurrentWindow is the knob of the previous stage (a window between two
+    // pauses); it now enables the concurrent cycles too.
+    g_config.concurrent = (GetConfig("GCShenConcurrent", 0) != 0) || (GetConfig("GCShenConcurrentWindow", 0) != 0);
+    g_config.stwMark = GetConfig("GCShenStwMark", 0) != 0;
+    g_config.inducedConcurrent = GetConfig("GCShenInducedConcurrent", 0) != 0;
+    g_config.continuous = GetConfig("GCShenContinuous", 0) != 0;
+    g_config.phaseDelayMs = (uint32_t)min(max((int64_t)0, GetConfig("GCShenPhaseDelayMs", 0)), (int64_t)1000);
     g_config.garbagePercent = (uint32_t)min((int64_t)100, GetConfig("GCShenGarbagePercent", 25));
     g_config.aggressive = GetConfig("GCShenAggressive", 0) != 0;
     int64_t verifyLevel = GetConfig("GCShenVerify", 0);
     g_config.verify = verifyLevel >= 1;
     g_config.reportStaleRoots = verifyLevel >= 2;
     g_config.stats = GetConfig("GCShenStats", 0) != 0;
+    g_config.trace = GetConfig("GCShenTrace", 0) != 0;
     size_t gen0size = (size_t)GCConfig::GetGen0Size();
     g_config.minBudget = (gen0size != 0) ? max(gen0size, (size_t)(256 * 1024)) : (size_t)(32 * 1024 * 1024);
 }
@@ -159,9 +188,19 @@ static uint8_t* g_heapStart;
 static uint8_t* g_heapEnd;
 static Region*  g_regions;
 static size_t   g_regionCount;
-static uint64_t* g_markBitmap;                   // 1 bit per 8 bytes of the reserved range
+// Mark bitmaps: 1 bit per 8 bytes of the reserved range. They swap roles at final mark.
+static uint64_t* g_completeBitmap;               // last finished marking: [start, tams)
+static uint64_t* g_markingBitmap;                // marking in progress: [start, markTams)
 static volatile uint32_t g_gcState;              // GC_STATE_* (read by the barriers)
+// Final mark .. init update refs: the load reference barrier evacuates the cset objects
+// that are not forwarded yet.
+static volatile bool g_evacuationInProgress;
 static MethodTable* g_freeObjectMT;
+
+inline RegionKind KindOf(const Region* r)
+{
+    return VolatileLoad(&r->kind);
+}
 
 inline bool InHeap(const void* p)
 {
@@ -245,18 +284,27 @@ inline void MakeFreeObject(uint8_t* header, size_t size)
 // From-space poisoning (GCShenVerify=1)
 //
 // After an object is evacuated, its old copy keeps only the forwarding pointer: the
-// header and every field are overwritten with a non-canonical address pattern. Using a
+// header and the fields are overwritten with a non-canonical address pattern. Using a
 // stale reference (a missed load reference barrier) to read a reference field then faults
 // on the first dereference, and a write through a stale reference (which would be lost)
-// is detected at pause 2, which checks that every old copy is still intact.
+// is detected at final update refs, which checks that every old copy is still intact.
+//
+// The length of an array or string is kept: a thread that lost the race to evacuate the
+// object computes the size of its (discarded) copy from it, possibly after the winner
+// poisoned the rest.
 //------------------------------------------------------------------------------------------
 
 const uintptr_t PoisonPattern = (uintptr_t)0xBAADF00DBAADF00DULL;
 
-static void PoisonFromSpaceCopy(uint8_t* o, size_t size)
+inline uint8_t* PoisonStart(MethodTable* mt, uint8_t* o)
+{
+    return o + (mt->HasComponentSize() ? 2 : 1) * sizeof(uintptr_t);
+}
+
+static void PoisonFromSpaceCopy(uint8_t* o, size_t size, MethodTable* mt)
 {
     *(uintptr_t*)(o - ObjHeaderSize) = PoisonPattern;
-    for (uint8_t* p = o + sizeof(uintptr_t); p < o - ObjHeaderSize + size; p += sizeof(uintptr_t))
+    for (uint8_t* p = PoisonStart(mt, o); p < o - ObjHeaderSize + size; p += sizeof(uintptr_t))
     {
         *(uintptr_t*)p = PoisonPattern;
     }
@@ -268,22 +316,27 @@ static void VerifyFromSpaceCopy(uint8_t* o)
     {
         FatalError("Shenandoah GC verify: a live object of the collection set lost its forwarding pointer");
     }
+    MethodTable* mt = ObjectMT(Forwardee(o));
     size_t size = ObjectSize(Forwardee(o));
     bool intact = (*(uintptr_t*)(o - ObjHeaderSize) == PoisonPattern);
-    for (uint8_t* p = o + sizeof(uintptr_t); intact && (p < o - ObjHeaderSize + size); p += sizeof(uintptr_t))
+    for (uint8_t* p = PoisonStart(mt, o); intact && (p < o - ObjHeaderSize + size); p += sizeof(uintptr_t))
     {
         intact = (*(uintptr_t*)p == PoisonPattern);
     }
     if (!intact)
     {
-        fprintf(stderr, "[shenandoah] from-space copy %p (to-space %p, MT %p) was modified during the window\n",
-            (void*)o, (void*)Forwardee(o), (void*)ObjectMT(Forwardee(o)));
+        fprintf(stderr, "[shenandoah] from-space copy %p (to-space %p, MT %p) was modified after its evacuation\n",
+            (void*)o, (void*)Forwardee(o), (void*)mt);
         FatalError("Shenandoah GC verify: the mutator wrote to a from-space copy (missed load reference barrier)");
     }
 }
 
 //------------------------------------------------------------------------------------------
-// Mark bitmap
+// Mark bitmaps
+//
+// The marking bitmap is written by the marking thread only. The complete bitmap is read
+// by any thread (object lookups) and, during evacuation, gets the marks of the copies from
+// every evacuating thread: those updates are atomic.
 //------------------------------------------------------------------------------------------
 
 inline size_t MarkBitIndex(const uint8_t* o)
@@ -291,18 +344,19 @@ inline size_t MarkBitIndex(const uint8_t* o)
     return (size_t)(o - g_heapStart) >> 3;
 }
 
-inline bool IsMarked(const uint8_t* o)
+inline bool IsMarkedIn(const uint64_t* bitmap, const uint8_t* o)
 {
     size_t bit = MarkBitIndex(o);
-    return (g_markBitmap[bit >> 6] & ((uint64_t)1 << (bit & 63))) != 0;
+    uint64_t word = __atomic_load_n(&bitmap[bit >> 6], __ATOMIC_RELAXED);
+    return (word & ((uint64_t)1 << (bit & 63))) != 0;
 }
 
-// Returns true if the bit was already set. Pauses only (single threaded).
-inline bool TestAndSetMark(const uint8_t* o)
+// Marking bitmap (single writer). Returns true if the bit was already set.
+inline bool TestAndSetMarkIn(uint64_t* bitmap, const uint8_t* o)
 {
     size_t bit = MarkBitIndex(o);
     uint64_t mask = (uint64_t)1 << (bit & 63);
-    uint64_t& word = g_markBitmap[bit >> 6];
+    uint64_t& word = bitmap[bit >> 6];
     if (word & mask)
     {
         return true;
@@ -311,23 +365,36 @@ inline bool TestAndSetMark(const uint8_t* o)
     return false;
 }
 
-inline uint64_t* RegionBitmap(const Region* r)
+inline void AtomicSetMark(uint64_t* bitmap, const uint8_t* o)
 {
-    return &g_markBitmap[((size_t)(r->start - g_heapStart) >> 3) >> 6];
+    size_t bit = MarkBitIndex(o);
+    __atomic_fetch_or(&bitmap[bit >> 6], (uint64_t)1 << (bit & 63), __ATOMIC_SEQ_CST);
+}
+
+inline void AtomicClearMark(uint64_t* bitmap, const uint8_t* o)
+{
+    size_t bit = MarkBitIndex(o);
+    __atomic_fetch_and(&bitmap[bit >> 6], ~((uint64_t)1 << (bit & 63)), __ATOMIC_SEQ_CST);
+}
+
+inline uint64_t* RegionBitmap(uint64_t* bitmap, const Region* r)
+{
+    return &bitmap[((size_t)(r->start - g_heapStart) >> 3) >> 6];
 }
 
 const size_t BitmapWordsPerRegion = (RegionSize >> 3) >> 6;
 
-inline void ClearRegionMarks(Region* r)
+inline void ClearRegionBitmap(uint64_t* bitmap, Region* r)
 {
-    memset(RegionBitmap(r), 0, BitmapWordsPerRegion * sizeof(uint64_t));
+    memset(RegionBitmap(bitmap, r), 0, BitmapWordsPerRegion * sizeof(uint64_t));
 }
 
-// Calls fn(o) for every marked object of the region, in address order.
+// Calls fn(o) for every marked object of the region, in address order. Nobody may change
+// the marks of the region meanwhile.
 template <typename TFn>
-inline void ForEachMarkedObject(Region* r, TFn fn)
+inline void ForEachMarkedObject(uint64_t* bitmap, Region* r, TFn fn)
 {
-    uint64_t* words = RegionBitmap(r);
+    uint64_t* words = RegionBitmap(bitmap, r);
     for (size_t w = 0; w < BitmapWordsPerRegion; w++)
     {
         uint64_t bits = words[w];
@@ -341,12 +408,12 @@ inline void ForEachMarkedObject(Region* r, TFn fn)
 }
 
 // Returns the closest marked object at or before 'p' in the region of 'p', or null.
-static uint8_t* FindPreviousMarked(Region* r, uint8_t* p)
+static uint8_t* FindPreviousMarked(uint64_t* bitmap, Region* r, uint8_t* p)
 {
-    uint64_t* words = RegionBitmap(r);
+    uint64_t* words = RegionBitmap(bitmap, r);
     size_t bit = (size_t)(p - r->start) >> 3;
     size_t w = bit >> 6;
-    uint64_t bits = words[w] & (~(uint64_t)0 >> (63 - (bit & 63)));
+    uint64_t bits = __atomic_load_n(&words[w], __ATOMIC_RELAXED) & (~(uint64_t)0 >> (63 - (bit & 63)));
     while (true)
     {
         if (bits != 0)
@@ -359,7 +426,100 @@ static uint8_t* FindPreviousMarked(Region* r, uint8_t* p)
             return nullptr;
         }
         w--;
-        bits = words[w];
+        bits = __atomic_load_n(&words[w], __ATOMIC_RELAXED);
+    }
+}
+
+// Returns the first marked object in [from, limit) (both in the region of 'from', limit at
+// most the end of the region), or null.
+static uint8_t* FindNextMarked(uint64_t* bitmap, Region* r, uint8_t* from, uint8_t* limit)
+{
+    uint64_t* words = RegionBitmap(bitmap, r);
+    size_t bit = (size_t)(from - r->start) >> 3;
+    size_t endBit = (size_t)(limit - r->start + 7) >> 3;
+    while (bit < endBit)
+    {
+        size_t w = bit >> 6;
+        uint64_t bits = __atomic_load_n(&words[w], __ATOMIC_RELAXED) & (~(uint64_t)0 << (bit & 63));
+        if (bits != 0)
+        {
+            size_t found = (w << 6) + (size_t)__builtin_ctzll(bits);
+            return (found < endBit) ? r->start + (found << 3) : nullptr;
+        }
+        bit = (w + 1) << 6;
+    }
+    return nullptr;
+}
+
+//------------------------------------------------------------------------------------------
+// Reference slots in an address range
+//------------------------------------------------------------------------------------------
+
+// Calls fn(slot) for the reference slots of the object 'o' that are in [lo, hi) (lo and
+// hi pointer aligned). Like GCDescEnumerateRefSlots, without visiting the other slots of
+// large arrays.
+template <typename TFn>
+static void EnumerateRefSlotsInRange(MethodTable* mt, uint8_t* o, size_t size, uint8_t* lo, uint8_t* hi, TFn fn)
+{
+    CGCDesc*       map = CGCDesc::GetCGCDescFromMT(mt);
+    CGCDescSeries* cur = map->GetHighestSeries();
+    ptrdiff_t      cnt = (ptrdiff_t)map->GetNumSeries();
+
+    if (cnt >= 0)
+    {
+        CGCDescSeries* last = map->GetLowestSeries();
+        do
+        {
+            uint8_t** slot = (uint8_t**)(o + cur->GetSeriesOffset());
+            uint8_t** stop = (uint8_t**)((uint8_t*)slot + cur->GetSeriesSize() + size);
+            if ((uint8_t*)slot < lo)
+                slot = (uint8_t**)lo;
+            if ((uint8_t*)stop > hi)
+                stop = (uint8_t**)hi;
+            for (; slot < stop; slot++)
+            {
+                fn(slot);
+            }
+            cur--;
+        } while (cur >= last);
+    }
+    else
+    {
+        // Repeating pattern (array of value types with references): one pattern per element.
+        uint8_t* base = o + cur->startoffset;
+        uint8_t* end  = o + size - sizeof(void*);
+        size_t stride = 0;
+        for (ptrdiff_t i = 0; i > cnt; i--)
+        {
+            stride += (size_t)(cur->val_serie + i)->nptrs * sizeof(void*) + (size_t)(cur->val_serie + i)->skip;
+        }
+        if (stride == 0)
+        {
+            FatalError("Shenandoah GC: invalid repeating GC descriptor");
+        }
+        uint8_t* element = base;
+        if (lo > base)
+        {
+            element = base + ((size_t)(lo - base) / stride) * stride;
+        }
+        for (; (element < end) && (element < hi); element += stride)
+        {
+            uint8_t** slot = (uint8_t**)element;
+            for (ptrdiff_t i = 0; i > cnt; i--)
+            {
+                HALF_SIZE_T skip  = (cur->val_serie + i)->skip;
+                HALF_SIZE_T nptrs = (cur->val_serie + i)->nptrs;
+                uint8_t**   stop  = slot + nptrs;
+                for (; slot < stop; slot++)
+                {
+                    if (((uint8_t*)slot >= lo) && ((uint8_t*)slot < hi))
+                    {
+                        fn(slot);
+                    }
+                }
+                slot = (uint8_t**)((uint8_t*)stop + skip);
+            }
+        }
     }
 }
 
@@ -586,8 +746,7 @@ enum class CollectReason
 {
     Induced,      // GC.Collect
     Budget,       // the allocation budget is spent
-    CloseWindow,  // finish the open window (pause 2 only)
-    OutOfMemory,  // no region left: finish the cycle in the same pause
+    OutOfMemory,  // no region left
 };
 
 class Heap : public IGCHeapInternal
@@ -600,7 +759,7 @@ public:
     void SetReservedVMLimit(size_t) override {}
 
     void WaitUntilConcurrentGCComplete() override {}
-    bool IsConcurrentGCInProgress() override { return false; }
+    bool IsConcurrentGCInProgress() override { return VolatileLoad(&m_cycleActive) && !VolatileLoad(&m_cycleStw); }
     void TemporaryEnableConcurrentGC() override {}
     void TemporaryDisableConcurrentGC() override {}
     bool IsConcurrentGCEnabled() override { return false; }
@@ -739,45 +898,84 @@ private:
     Region* TakeHumongousRegions(size_t size);
     bool CommitRegion(Region* r);
     void FreeRegion(Region* r);
+    void ReleaseUnusedRegion(Region* r);
+    static void PrepareBitmaps(Region* r);
     bool PublishChunk(Region* r, uint8_t* chunkStart);
     uint8_t* AllocateDirect(Region** allocRegion, RegionKind kind, size_t size);
     uint8_t* AllocateChunk(gc_alloc_context* acontext, size_t size);
     uint8_t* TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t flags);
     void RetireAllocContext(gc_alloc_context* acontext);
-    void RetireAllocRegions();
+    void RetireAllocContexts();
     static void RetireAllocContextCallback(gc_alloc_context* acontext, void* param);
     static void ZeroIfReused(Region* r, uint8_t* start, size_t size);
 
-    // cycle
-    void Collect(CollectReason reason);
-    void Pause1();
-    void Pause2();
-    void Mark();
-    void DrainMarkStack();
+    // requests
+    bool UseControlThread();
+    bool EnsureControlThread();
+    void CheckBudget();
+    void HandleAllocationFailure(int attempt);
+    void CollectInline(CollectReason reason);
+    void RequestFullCycle(bool stw);
+    template <typename TCond> void WaitForCycles(TCond cond);
+    static void ControlThreadStart(void* arg);
+    void ControlThreadLoop();
+
+    // cycle driver
+    void RunCycle(bool stw, bool induced);
+    template <typename TFn> void RunPause(TFn fn);
+    template <typename TFn> void RunConcurrent(TFn fn);
+    void SuspendForPause();
+    void ResumeAfterPause();
+    bool Checkpoint(size_t& counter);
+    void Trace(const char* phase);
+
+    // phases
+    void InitMark(bool concurrentMarking);
+    bool ConcurrentMark(bool concurrent);
+    void FinalMark();
+    bool ConcurrentEvacuate(bool concurrent);
+    bool ConcurrentCoalesce(bool concurrent);
+    void InitUpdateRefs();
+    bool ConcurrentUpdateRefs(bool concurrent);
+    void FinalUpdateRefs();
+    void EndCycle();
+    bool ResetMarkingBitmap(bool concurrent);
+
+    // marking
     void MarkObject(uint8_t* o);
+    bool DrainMarkStack(bool concurrent);
+    void MarkNewObjects();
+    bool ScanDirtyPages(bool concurrent);
+    void ScanDirtyPage(Region* r, uint8_t* pageStart, uint8_t* pageEnd);
     void ScanDependentHandles(ScanContext* sc);
-    void SelectCollectionSet();
-    void CoalesceDeadSpace(Region* r);
-    void Evacuate();
-    uint8_t* EvacuationAllocate(size_t size);
-    void UpdateRoots(bool countStaleRoots);
-    void UpdateHeapReferences();
-    void VerifyHeap(const char* when);
-    void ComputeBudget();
+    void SetWriteWatch(bool enable);
+    void FreeDeadRegions();
     static void PromoteCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
+
+    // evacuation and reference updating
+    void SelectCollectionSet();
+    uint8_t* EvacuateObject(uint8_t* o);
+    uint8_t* EvacuationAllocate(size_t size);
+    Region* TakeEvacuationRegion();
+    void CoalesceDeadSpace(Region* r);
+    void UpdateRoots(bool countStaleRoots);
     static void RelocateCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
     static void CountStaleRootCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
     static uint8_t* RelocateAddress(uint8_t* p, bool interior);
+    static uint8_t* ResolveCsetObject(uint8_t* o);
+
+    // verification and budget
+    void VerifyHeap(const char* when);
+    void VerifyMarking();
+    static void VerifyRootMarkedCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
+    void ComputeBudget();
 
     // object lookups
     uint8_t* FindObjectAtPause(uint8_t* p);
     static uint8_t* FindObjectConcurrent(uint8_t* p);
     template <typename TFn> static void ForEachObject(Region* r, TFn fn);
-
-    // control thread
-    static void ControlThreadStart(void* arg);
-    void ControlThreadLoop();
-    void EnsureControlThread();
+    template <typename TFn> static void ForEachObjectBelow(Region* r, uint8_t* end, TFn fn);
+    template <typename TFn> static void ForEachLiveObject(Region* r, TFn fn);
 
     // reserved range
     size_t m_reserveSize = 0;
@@ -790,36 +988,64 @@ private:
     SpinLock m_heapLock;
     Region* m_mutatorRegion = nullptr;
     Region* m_pinnedRegion = nullptr;
-    Region* m_evacRegion = nullptr;
     size_t m_freeHint = 0;
     size_t m_usedRegionCount = 0;
-    volatile size_t m_allocatedSinceCycle = 0;
+    volatile size_t m_allocatedSinceCycle = 0;   // since the last init mark
     uint64_t m_totalAllocatedBytes = 0;
 
-    // cycle state (m_gcLock)
-    SpinLock m_gcLock;
+    // evacuation (m_evacLock; the evacuation region's top is bumped with a CAS)
+    SpinLock m_evacLock;
+    Region* volatile m_evacRegion = nullptr;
+    Region** m_evacReserve = nullptr;        // regions reserved at final mark
+    size_t m_evacReserveCount = 0;
+    size_t m_evacReserveUsed = 0;
+
+    // requests (m_requestLock)
+    SpinLock m_requestLock;
+    volatile bool m_cycleRequested = false;      // the budget asks for a concurrent cycle
+    uint64_t m_fullRequested = 0;                // tickets of the requests for a full cycle
+    bool m_fullRequestStw = false;               // a pending full cycle request wants a pause
+    volatile uint64_t m_fullCompleted = 0;       // last ticket served
+    volatile bool m_degenerateRequested = false; // finish the running cycle in one pause
+    volatile uint64_t m_cyclesCompleted = 0;
+    volatile bool m_cycleActive = false;         // init mark .. the end of the cycle
+
+    // control thread
+    enum : int32_t { ControlThreadNotStarted, ControlThreadRunning, ControlThreadFailed };
+    volatile int32_t m_controlThreadState = ControlThreadNotStarted;
+    GCEvent m_controlEvent;
+    GCEvent m_cycleDoneEvent;
+
+    // cycle state (owned by the thread that runs the cycle)
+    SpinLock m_gcLock;                      // inline cycles
     volatile bool m_gcInProgress = false;   // set by the EE around suspensions
     volatile bool m_inPause = false;        // the EE is suspended and a pause runs
-    size_t m_pauseCount = 0;
     volatile int32_t m_gcStarted = 0;
-    volatile bool m_windowOpen = false;
-    uint64_t m_windowOpenedAt = 0;
+    bool m_eeSuspended = false;             // the cycle has the EE suspended
+    bool m_degenerated = false;             // the rest of the cycle runs in the current pause
+    volatile bool m_cycleStw = false;       // the cycle started as a stop-the-world cycle
+    bool m_inducedCycle = false;
+    bool m_skipNewObjects = false;          // concurrent marking: objects above markTams are live
+    bool m_markingActive = false;           // final mark: IsPromoted reads the marking bitmap
+    bool m_writeWatchEnabled = false;
+    bool m_haveCset = false;
+    bool m_foundFinalizers = false;
+    bool m_enableFinalization = false;      // after the pause
+    int64_t m_pauseStart = 0;
+    size_t m_pauseCount = 0;
     size_t m_budget = 0;
     size_t m_liveAfterLastGC = 0;
     size_t m_markedBytes = 0;
     volatile size_t m_gcCount = 0;
     uint64_t m_brickEpoch = 1;
-    bool m_foundFinalizers = false;
     size_t m_lastGCStartTime = 0;
     size_t m_lastGCDuration = 0;
     int64_t m_totalPauseDuration = 0;
     int64_t m_qpf = 1;
-    size_t m_staleRootsAtPause2 = 0;
+    size_t m_staleRoots = 0;
     MarkStack m_markStack;
     FinalizeQueue m_finalizeQueue;
     GCEvent m_waitForGCEvent;
-    GCEvent m_controlEvent;
-    bool m_controlThreadStarted = false;
 
     // frozen segments
     struct FrozenSegment
@@ -853,12 +1079,12 @@ HRESULT Heap::Initialize()
         return E_FAIL;
     }
 
-    if (g_config.concurrentWindow && !g_barrierRequirementsQueried)
+    if (g_config.concurrent && !g_barrierRequirementsQueried)
     {
         // The runtime did not ask for the barrier requirements: it has no load reference
         // barrier, so every cycle has to complete in one pause.
-        g_config.concurrentWindow = false;
-        GCToEEInterface::LogErrorToHost("Shenandoah GC: the runtime does not support load reference barriers, GCShenConcurrentWindow is ignored");
+        g_config.concurrent = false;
+        GCToEEInterface::LogErrorToHost("Shenandoah GC: the runtime does not support load reference barriers, GCShenConcurrent is ignored");
     }
 
     // Reserve the heap range.
@@ -897,15 +1123,38 @@ HRESULT Heap::Initialize()
         r->start = heap + (i << RegionShift);
         r->top = r->start;
         r->tams = r->start;
+        r->markTams = r->start;
+        r->updateWatermark = r->start;
         r->kind = RegionKind::Free;
     }
 
-    // Mark bitmap: reserved for the whole range, committed with the regions.
+    // Mark bitmaps: reserved for the whole range, committed with the regions.
     size_t bitmapSize = reserve >> 6;
-    g_markBitmap = (uint64_t*)GCToOSInterface::VirtualReserve(bitmapSize, GCToOSInterface::GetPageSize(), 0);
-    if (g_markBitmap == nullptr)
+    g_completeBitmap = (uint64_t*)GCToOSInterface::VirtualReserve(bitmapSize, GCToOSInterface::GetPageSize(), 0);
+    g_markingBitmap = (uint64_t*)GCToOSInterface::VirtualReserve(bitmapSize, GCToOSInterface::GetPageSize(), 0);
+    if ((g_completeBitmap == nullptr) || (g_markingBitmap == nullptr))
     {
         return E_OUTOFMEMORY;
+    }
+
+    m_evacReserve = new (nothrow) Region*[g_regionCount];
+    if (m_evacReserve == nullptr)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    if (g_config.concurrent)
+    {
+        // Software write watch table (one byte per 4 KB page), written by the write barriers
+        // during concurrent marking. They write it for any heap address, so it covers the
+        // whole reserved range; its pages only get memory when they are written.
+        size_t tableSize = SoftwareWriteWatch::GetTableByteSize(g_heapStart, g_heapEnd);
+        uint8_t* table = (uint8_t*)GCToOSInterface::VirtualReserve(tableSize, GCToOSInterface::GetPageSize(), 0);
+        if ((table == nullptr) || !GCToOSInterface::VirtualCommit(table, tableSize))
+        {
+            return E_OUTOFMEMORY;
+        }
+        SoftwareWriteWatch::InitializeUntranslatedTable(table, g_heapStart);
     }
 
     // Card table and card bundles: the GC does not use them (it is not generational), but
@@ -928,7 +1177,8 @@ HRESULT Heap::Initialize()
     g_gc_card_bundle_table = (uint32_t*)(m_cardBundleTable - ((size_t)g_heapStart >> CardBundleByteShift));
 #endif
 
-    if (!m_waitForGCEvent.CreateManualEventNoThrow(TRUE) || !m_controlEvent.CreateAutoEventNoThrow(FALSE))
+    if (!m_waitForGCEvent.CreateManualEventNoThrow(TRUE) || !m_controlEvent.CreateAutoEventNoThrow(FALSE) ||
+        !m_cycleDoneEvent.CreateManualEventNoThrow(FALSE))
     {
         return E_FAIL;
     }
@@ -995,7 +1245,8 @@ bool Heap::CommitRegion(Region* r)
     {
         return false;
     }
-    if (!GCToOSInterface::VirtualCommit(RegionBitmap(r), BitmapWordsPerRegion * sizeof(uint64_t)))
+    if (!GCToOSInterface::VirtualCommit(RegionBitmap(g_completeBitmap, r), BitmapWordsPerRegion * sizeof(uint64_t)) ||
+        !GCToOSInterface::VirtualCommit(RegionBitmap(g_markingBitmap, r), BitmapWordsPerRegion * sizeof(uint64_t)))
     {
         GCToOSInterface::VirtualDecommit(r->start, RegionSize);
         return false;
@@ -1011,22 +1262,42 @@ bool Heap::CommitRegion(Region* r)
     }
     r->committed = true;
     r->everUsed = false;
+    r->bitmapsDirty = false;
     m_committedBytes += RegionSize;
     return true;
 }
 
-static void InitRegionForUse(Region* r, RegionKind kind)
+static void InitRegionForUse(Region* r, RegionKind kind, uint8_t* top)
 {
-    r->kind = kind;
-    r->top = r->start;
+    r->top = top;
     r->tams = r->start;
+    r->markTams = r->start;
+    r->updateWatermark = r->start;
     r->liveBytes = 0;
     r->humongousCount = 0;
     r->inCset = false;
     r->pinnedThisCycle = false;
     r->isAllocRegion = false;
+    r->isEvacRegion = false;
+    r->needsCoalesce = false;
+    r->needsUpdate = false;
     r->chunkCount = 0;
     r->bricksEpoch = 0;
+    // Last: a concurrent reader that sees the new kind sees the fields above (x64 keeps
+    // stores in order; VolatileStore keeps the compiler from moving them after it).
+    VolatileStore(&r->kind, kind);
+}
+
+// A region taken from the free list must have clean bitmaps: its old marks would describe
+// objects that no longer exist. Heap lock held (or pause).
+void Heap::PrepareBitmaps(Region* r)
+{
+    if (r->bitmapsDirty)
+    {
+        ClearRegionBitmap(g_completeBitmap, r);
+        ClearRegionBitmap(g_markingBitmap, r);
+        r->bitmapsDirty = false;
+    }
 }
 
 // Heap lock held.
@@ -1044,7 +1315,8 @@ Region* Heap::TakeFreeRegion(RegionKind kind)
             return nullptr;
         }
         m_freeHint = i + 1;
-        InitRegionForUse(r, kind);
+        PrepareBitmaps(r);
+        InitRegionForUse(r, kind, r->start);
         m_usedRegionCount++;
         return r;
     }
@@ -1086,15 +1358,15 @@ Region* Heap::TakeHumongousRegions(size_t size)
                     return nullptr;
                 }
             }
-            Region* first = &g_regions[runStart];
-            InitRegionForUse(first, RegionKind::HumongousStart);
-            first->humongousCount = (uint32_t)count;
-            first->top = first->start + size;
             for (size_t j = runStart + 1; j <= i; j++)
             {
-                InitRegionForUse(&g_regions[j], RegionKind::HumongousCont);
-                g_regions[j].top = g_regions[j].start;
+                PrepareBitmaps(&g_regions[j]);
+                InitRegionForUse(&g_regions[j], RegionKind::HumongousCont, g_regions[j].start);
             }
+            Region* first = &g_regions[runStart];
+            PrepareBitmaps(first);
+            InitRegionForUse(first, RegionKind::HumongousStart, first->start + size);
+            first->humongousCount = (uint32_t)count;
             m_usedRegionCount += count;
             return first;
         }
@@ -1102,15 +1374,28 @@ Region* Heap::TakeHumongousRegions(size_t size)
     return nullptr;
 }
 
-// Pause only (or heap lock held).
+// Pause only. The bitmaps are cleared when the region is taken again (or by the
+// concurrent reset).
 void Heap::FreeRegion(Region* r)
 {
     assert(r->kind != RegionKind::Free);
-    ClearRegionMarks(r);
-    InitRegionForUse(r, RegionKind::Free);
+    InitRegionForUse(r, RegionKind::Free, r->start);
     r->everUsed = true;
+    r->bitmapsDirty = true;
     m_usedRegionCount--;
     g_stats.freedRegions++;
+    size_t index = (size_t)(r - g_regions);
+    if (index < m_freeHint)
+    {
+        m_freeHint = index;
+    }
+}
+
+// Pause only: returns an evacuation reserve region that received no object.
+void Heap::ReleaseUnusedRegion(Region* r)
+{
+    InitRegionForUse(r, RegionKind::Free, r->start);
+    m_usedRegionCount--;
     size_t index = (size_t)(r - g_regions);
     if (index < m_freeHint)
     {
@@ -1173,20 +1458,11 @@ void Heap::FixAllocContext(gc_alloc_context* acontext, void* arg, void* heap)
     RetireAllocContext(acontext);
 }
 
-// Pause only: the allocation regions keep their objects, new allocations take new regions.
-void Heap::RetireAllocRegions()
+// Pause only: makes every allocation context parseable (the allocation regions stay: their
+// objects end at top, and new allocations start there).
+void Heap::RetireAllocContexts()
 {
-    Region* regions[] = { m_mutatorRegion, m_pinnedRegion, m_evacRegion };
-    for (Region* r : regions)
-    {
-        if (r != nullptr)
-        {
-            r->isAllocRegion = false;
-        }
-    }
-    m_mutatorRegion = nullptr;
-    m_pinnedRegion = nullptr;
-    m_evacRegion = nullptr;
+    GCToEEInterface::GcEnumAllocContexts(&RetireAllocContextCallback, this);
 }
 
 // Heap lock held. Carves 'size' bytes from the allocation region (taking a new one if
@@ -1359,23 +1635,14 @@ Object* Heap::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
         return (Object*)obj;
     }
 
-    // Start or finish a cycle when the budget says so.
-    if (VolatileLoad(&m_windowOpen) &&
-        (VolatileLoad(&m_allocatedSinceCycle) >= m_budget / g_config.windowBudgetDivisor))
-    {
-        Collect(CollectReason::CloseWindow);
-    }
-    else if (VolatileLoad(&m_allocatedSinceCycle) >= m_budget)
-    {
-        Collect(CollectReason::Budget);
-    }
+    // Start a cycle when the budget is spent (or wait for the running one).
+    CheckBudget();
 
     uint8_t* obj = TryAllocate(acontext, size, flags);
     for (int attempt = 0; (obj == nullptr) && (attempt < 3); attempt++)
     {
-        // Out of regions: complete a full cycle (freeing the cset too) and retry. The
-        // first attempts may find that another thread collected meanwhile.
-        Collect(CollectReason::OutOfMemory);
+        // Out of regions: let a cycle free some and retry.
+        HandleAllocationFailure(attempt);
         obj = TryAllocate(acontext, size, flags);
     }
     if (obj == nullptr)
@@ -1500,8 +1767,9 @@ uint8_t* Heap::FindObjectAtPause(uint8_t* p)
 }
 
 // Any time: the object containing 'p'. Safe while other threads allocate.
-//  - Below tams the region has mark bits (objects that survived the last marking, or
-//    were evacuated into it); the rest of [start, tams) are free objects.
+//  - Below tams the region has mark bits in the complete bitmap (objects that survived the
+//    last marking, or were evacuated into it); the rest of [start, tams) are dead or free
+//    objects.
 //  - Above tams every object was allocated in a chunk recorded in chunkStarts, and the
 //    objects of a chunk are contiguous from its start. An object that a thread can see
 //    (it holds an interior pointer to it) is fully visible, and so are the objects
@@ -1510,15 +1778,17 @@ uint8_t* Heap::FindObjectAtPause(uint8_t* p)
 uint8_t* Heap::FindObjectConcurrent(uint8_t* p)
 {
     Region* r = RegionOf(p);
-    while (r->kind == RegionKind::HumongousCont)
+    RegionKind kind = KindOf(r);
+    while (kind == RegionKind::HumongousCont)
     {
         r--;
+        kind = KindOf(r);
     }
-    if (r->kind == RegionKind::Free)
+    if (kind == RegionKind::Free)
     {
         return nullptr;
     }
-    if (r->kind == RegionKind::HumongousStart)
+    if (kind == RegionKind::HumongousStart)
     {
         uint8_t* o = r->start + ObjHeaderSize;
         return ((p >= o) && (p < o + ObjectSize(o))) ? o : nullptr;
@@ -1526,7 +1796,7 @@ uint8_t* Heap::FindObjectConcurrent(uint8_t* p)
 
     if (p < r->tams + ObjHeaderSize)
     {
-        uint8_t* o = FindPreviousMarked(r, p);
+        uint8_t* o = FindPreviousMarked(g_completeBitmap, r, p);
         if ((o == nullptr) || (p >= o + ObjectSizeMaybeForwarded(o)))
         {
             return nullptr;
@@ -1594,6 +1864,8 @@ bool Heap::IsHeapPointer(void* object, bool small_heap_only)
     return true;
 }
 
+// During final mark: marked by the marking in progress. Otherwise: alive at the last
+// finished marking, or allocated since.
 bool Heap::IsPromoted(Object* object)
 {
     uint8_t* o = (uint8_t*)object;
@@ -1601,7 +1873,12 @@ bool Heap::IsPromoted(Object* object)
     {
         return true;
     }
-    return IsMarked(o);
+    if (m_markingActive)
+    {
+        return IsMarkedIn(g_markingBitmap, o);
+    }
+    Region* r = RegionOf(o);
+    return (o >= r->tams + ObjHeaderSize) || IsMarkedIn(g_completeBitmap, o);
 }
 
 Object* Heap::NextObj(Object* object)
@@ -1642,14 +1919,22 @@ Object* Heap::LoadReferenceBarrierSlow(Object* obj)
     {
         return obj;
     }
-    if (IsForwarded(o))
+    uintptr_t mtWord = VolatileLoad((uintptr_t*)o);
+    if ((mtWord & ForwardedBit) != 0)
     {
         if (g_config.stats)
             Interlocked::Increment(&g_stats.lrbForwarded);
-        return (Object*)Forwardee(o);
+        return (Object*)(mtWord & ~(uintptr_t)3);
     }
-    // Every live object of the cset was evacuated at pause 1: the mutator reached a dead
-    // object, the heap is corrupt.
+    if (VolatileLoad(&g_evacuationInProgress))
+    {
+        // The collector did not copy this object yet: the mutator copies it itself, so
+        // that it never uses (or writes to) the from-space copy.
+        Interlocked::Increment(&g_stats.mutatorEvacuations);
+        return (Object*)g_heap->EvacuateObject(o);
+    }
+    // Every live object of the cset is evacuated by init update refs: the mutator reached a
+    // dead object, the heap is corrupt.
     FatalError("Shenandoah GC: load reference barrier found an unforwarded object in the collection set");
 }
 
