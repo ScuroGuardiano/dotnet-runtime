@@ -7211,6 +7211,10 @@ TADDR Thread::GetStaticFieldAddrNoCreate(FieldDesc *pFD)
     {
         _ASSERTE(result != (TADDR)NULL);
         PTR_Object obj = *PTR_UNCHECKED_OBJECTREF(result);
+#ifndef DACCESS_COMPILE
+        // The box is referenced from a GC heap object: go through the load reference barrier.
+        obj = ObjectRefLoadBarrier(obj);
+#endif
         if (obj == NULL)
             return (TADDR)NULL;
         result = dac_cast<TADDR>(obj->GetData());

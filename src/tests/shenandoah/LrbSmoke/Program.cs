@@ -42,6 +42,7 @@ static class Program
             Run("unsafe", UnsafeLoads.Run);
             Run("bulk-copies", BulkCopies.Run);
             Run("cas-contention", CasContention.Run);
+            Run("vm", VmPaths.Run);
         }
 
         Console.WriteLine(s_failures == 0 ? "PASS" : $"FAILURES: {s_failures}");

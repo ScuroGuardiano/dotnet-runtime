@@ -64,7 +64,7 @@ public:
 
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF <StackFrameHelper> STACKFRAMEHELPERREF;
 #else
 typedef StackFrameHelper* STACKFRAMEHELPERREF;

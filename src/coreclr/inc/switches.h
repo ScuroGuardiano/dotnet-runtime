@@ -23,6 +23,19 @@
 #define USE_CHECKED_OBJECTREFS
 #endif
 
+// The VM's own reads of object references from the GC heap go through the load
+// reference barrier (docs/design/features/shenandoah-gc.md, L6): OBJECTREF and REF<T>
+// are classes whose copies, dereferences and comparisons resolve forwarded objects.
+// Load reference barriers are only supported on linux-x64.
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
+#define USE_LRB_OBJECTREFS
+#endif
+
+// OBJECTREF and REF<T> are classes (instead of plain pointers).
+#if defined(USE_CHECKED_OBJECTREFS) || defined(USE_LRB_OBJECTREFS)
+#define OBJECTREF_IS_CLASS
+#endif
+
 #ifndef TARGET_64BIT
 #define FAT_DISPATCH_TOKENS
 #endif

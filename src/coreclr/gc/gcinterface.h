@@ -1110,7 +1110,7 @@ inline GC_ALLOC_FLAGS& operator|=(GC_ALLOC_FLAGS& a, GC_ALLOC_FLAGS b)
 inline GC_ALLOC_FLAGS& operator&=(GC_ALLOC_FLAGS& a, GC_ALLOC_FLAGS b)
 {return (GC_ALLOC_FLAGS&)((int&)a &= (int)b);}
 
-#if defined(USE_CHECKED_OBJECTREFS) && !defined(_NOVM)
+#if defined(OBJECTREF_IS_CLASS) && !defined(_NOVM)
 #define OBJECTREF_TO_UNCHECKED_OBJECTREF(objref)    (*((_UNCHECKED_OBJECTREF*)&(objref)))
 #define UNCHECKED_OBJECTREF_TO_OBJECTREF(obj)       (OBJECTREF(obj))
 #else

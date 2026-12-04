@@ -59,7 +59,32 @@ void OBJECTREF_EnumMemoryRegions(OBJECTREF ref);
 #endif
 
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef USE_LRB_OBJECTREFS
+// The load reference barrier for object references read by VM code
+// (see GCHeapUtilities::LoadReferenceBarrier, which this duplicates because
+// OBJECTREF is defined before GCHeapUtilities).
+typedef Object* (LOCALGC_CALLCONV *GcLoadReferenceBarrierSlowFn)(Object* obj);
+extern "C" volatile uint32_t* g_gc_lrb_state;
+extern "C" GcLoadReferenceBarrierSlowFn g_gc_lrb_slow;
+
+inline Object* ObjectRefLoadBarrier(Object* obj)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    if ((obj != nullptr) && ((*g_gc_lrb_state & GC_STATE_HAS_FORWARDED) != 0))
+    {
+        return g_gc_lrb_slow(obj);
+    }
+    return obj;
+}
+#else
+inline Object* ObjectRefLoadBarrier(Object* obj)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    return obj;
+}
+#endif // USE_LRB_OBJECTREFS
+
+#ifdef OBJECTREF_IS_CLASS
 
 
 //=========================================================================
@@ -259,17 +284,67 @@ class REF : public OBJECTREF
 
 };
 
+#ifndef USE_CHECKED_OBJECTREFS
+//-------------------------------------------------------------
+// Release definitions (USE_LRB_OBJECTREFS): no validation, but every
+// value that is read through an OBJECTREF (copied, dereferenced or compared)
+// goes through the load reference barrier, so that VM code never uses a
+// stale (from-space) copy of an object whose reference it read from the GC heap.
+//-------------------------------------------------------------
+inline OBJECTREF::OBJECTREF() { LIMITED_METHOD_DAC_CONTRACT; }
+inline OBJECTREF::OBJECTREF(const OBJECTREF& objref) : m_asObj(ObjectRefLoadBarrier(objref.m_asObj)) { LIMITED_METHOD_DAC_CONTRACT; }
+inline OBJECTREF::OBJECTREF(const OBJECTREF* pObjref, tagVolatileLoadWithoutBarrier tag)
+    : m_asObj(ObjectRefLoadBarrier(VolatileLoadWithoutBarrier(&pObjref->m_asObj))) { LIMITED_METHOD_DAC_CONTRACT; }
+inline OBJECTREF::OBJECTREF(TADDR nul) : m_asObj(ObjectRefLoadBarrier((Object*)nul)) { LIMITED_METHOD_DAC_CONTRACT; }
+inline OBJECTREF::OBJECTREF(Object* pObject) : m_asObj(ObjectRefLoadBarrier(pObject)) { LIMITED_METHOD_DAC_CONTRACT; }
+inline int OBJECTREF::operator!() const { LIMITED_METHOD_DAC_CONTRACT; return m_asObj == nullptr; }
+inline int OBJECTREF::operator==(const OBJECTREF& objref) const
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    return ObjectRefLoadBarrier(m_asObj) == ObjectRefLoadBarrier(objref.m_asObj);
+}
+inline int OBJECTREF::operator!=(const OBJECTREF& objref) const
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    return ObjectRefLoadBarrier(m_asObj) != ObjectRefLoadBarrier(objref.m_asObj);
+}
+inline Object* OBJECTREF::operator->() { LIMITED_METHOD_DAC_CONTRACT; return ObjectRefLoadBarrier(m_asObj); }
+inline const Object* OBJECTREF::operator->() const { LIMITED_METHOD_DAC_CONTRACT; return ObjectRefLoadBarrier(m_asObj); }
+inline OBJECTREF& OBJECTREF::operator=(const OBJECTREF& objref)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    m_asObj = ObjectRefLoadBarrier(objref.m_asObj);
+    return *this;
+}
+inline OBJECTREF& OBJECTREF::operator=(TADDR nul)
+{
+    LIMITED_METHOD_DAC_CONTRACT;
+    m_asObj = (Object*)nul;
+    return *this;
+}
+inline void OBJECTREF::Validate(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncBlock) { LIMITED_METHOD_DAC_CONTRACT; }
+#endif // !USE_CHECKED_OBJECTREFS
+
 #define ObjectToOBJECTREF(obj)     (OBJECTREF(obj))
 #define OBJECTREFToObject(objref)  ((objref).operator-> ())
 #define ObjectToSTRINGREF(obj)     (STRINGREF(obj))
+#ifdef USE_CHECKED_OBJECTREFS
 #define STRINGREFToObject(objref)  (*( (StringObject**) &(objref) ))
+#else
+#define STRINGREFToObject(objref)  ((StringObject*)ObjectRefLoadBarrier(*( (Object**) &(objref) )))
+#endif
 #define VolatileLoadWithoutBarrierOBJECTREF(pObj) (OBJECTREF(pObj, OBJECTREF::tagVolatileLoadWithoutBarrier::tag))
 
+#ifdef USE_CHECKED_OBJECTREFS
 // the while (0) syntax below is to force a trailing semicolon on users of the macro
 #define VALIDATEOBJECT(obj) do {if ((obj) != NULL) (obj)->Validate();} while (0)
 #define VALIDATEOBJECTREF(objref) do { Object* validateObjectRefObj = OBJECTREFToObject(objref); VALIDATEOBJECT(validateObjectRefObj); } while (0)
+#else
+#define VALIDATEOBJECTREF(objref)
+#define VALIDATEOBJECT(obj)
+#endif
 
-#else   // _DEBUG_IMPL
+#else   // OBJECTREF_IS_CLASS
 
 #define VALIDATEOBJECTREF(objref)
 #define VALIDATEOBJECT(obj)
@@ -280,7 +355,7 @@ class REF : public OBJECTREF
 #define STRINGREFToObject(objref) ((PTR_StringObject) (objref))
 #define VolatileLoadWithoutBarrierOBJECTREF(pObj) VolatileLoadWithoutBarrier(pObj)
 
-#endif // _DEBUG_IMPL
+#endif // OBJECTREF_IS_CLASS
 
 
 // <TODO> Get rid of these!  Don't use them any more!</TODO>

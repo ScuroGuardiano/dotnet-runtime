@@ -77,6 +77,21 @@ run_mode shen-hard-limit         "$work/fork" "${shen[@]}" DOTNET_GCHeapHardLimi
 run_mode shen-official           "$official_root" "${shen_official[@]}"
 run_mode shen-official-verify    "$official_root" "${shen_official[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 
+# Window mode: the cycle is split into two pauses and the mutator runs between them with
+# forwarded objects in the heap (needs the barriers, i.e. the forked runtime). With
+# GCShenVerify=1 the from-space copies are poisoned, so any use of a stale reference
+# crashes (or is reported at the second pause) instead of silently reading old data.
+win=("${shen[@]}" DOTNET_GCShenConcurrentWindow=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1)
+run_mode shen-window             "$work/fork" "${shen[@]}" DOTNET_GCShenConcurrentWindow=1
+run_mode shen-window-verify      "$work/fork" "${win[@]}"
+run_mode shen-window-fullopts    "$work/fork" "${win[@]}" DOTNET_TieredCompilation=0
+run_mode shen-window-minopts     "$work/fork" "${win[@]}" DOTNET_JITMinOpts=1
+run_mode shen-window-osr         "$work/fork" "${win[@]}" DOTNET_TC_OnStackReplacement_InitialCounter=1 DOTNET_OSR_HitLimit=1
+run_mode shen-window-small       "$work/fork" "${win[@]}" DOTNET_GCgen0size=0x80000
+run_mode shen-window-long        "$work/fork" "${win[@]}" DOTNET_GCShenWindowMs=0x14
+# The official runtime has no barriers: the window must be refused there, not opened.
+run_mode shen-official-window    "$official_root" "${shen_official[@]}" DOTNET_GCShenConcurrentWindow=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
+
 if [[ -n "$checked_jit_dir" ]]; then
     run_mode checked-jit-lrb             "$work/fork-checked-jit" "${lrb[@]}"
     run_mode checked-jit-lrb-fullopts    "$work/fork-checked-jit" "${lrb[@]}" DOTNET_TieredCompilation=0
@@ -84,6 +99,8 @@ if [[ -n "$checked_jit_dir" ]]; then
         run_mode "checked-jit-lrb-jitstress-$stress" "$work/fork-checked-jit" "${lrb[@]}" DOTNET_JitStress=$stress DOTNET_TieredCompilation=0
     done
     run_mode checked-jit-lrb-splittrees  "$work/fork-checked-jit" "${lrb[@]}" DOTNET_JitStressModeNames="STRESS_SPLIT_TREES_RANDOMLY STRESS_SPLIT_TREES_REMOVE_COMMAS" DOTNET_TieredCompilation=0
+    run_mode checked-jit-window-verify   "$work/fork-checked-jit" "${win[@]}" DOTNET_TieredCompilation=0
+    run_mode checked-jit-window-stress   "$work/fork-checked-jit" "${win[@]}" DOTNET_JitStress=2 DOTNET_TieredCompilation=0
 fi
 
 exit $failed

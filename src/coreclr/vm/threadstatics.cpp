@@ -71,7 +71,12 @@ PTR_VOID GetThreadLocalStaticBaseNoCreate(Thread* pThread, TLSIndex index)
 #else
                 _UNCHECKED_OBJECTREF* targetArray = reinterpret_cast<_UNCHECKED_OBJECTREF*>(arrayTargetAddress);
 #endif
+#ifdef DACCESS_COMPILE
                 pTLSBaseAddress = dac_cast<TADDR>(targetArray[arrayIndex]);
+#else
+                // The array is a GC heap object: its elements go through the load reference barrier.
+                pTLSBaseAddress = dac_cast<TADDR>(ObjectRefLoadBarrier(targetArray[arrayIndex]));
+#endif
             }
         }
         else if (index.GetTLSIndexType() == TLSIndexType::DirectOnThreadLocalData)
@@ -538,7 +543,8 @@ void* GetThreadLocalStaticBase(TLSIndex index)
         }
         gcBaseAddresses.ppTLSBaseAddress = (TADDR*)(tlsArray->GetDataPtr() + (index.GetIndexOffset() - NUMBER_OF_TLSOFFSETS_NOT_USED_IN_NONCOLLECTIBLE_ARRAY)) ;
         staticIsNonCollectible = true;
-        gcBaseAddresses.pTLSBaseAddress = *gcBaseAddresses.ppTLSBaseAddress;
+        // The array is a GC heap object: its elements go through the load reference barrier.
+        gcBaseAddresses.pTLSBaseAddress = (TADDR)ObjectRefLoadBarrier((Object*)*gcBaseAddresses.ppTLSBaseAddress);
     }
     else if (index.GetTLSIndexType() == TLSIndexType::DirectOnThreadLocalData)
     {

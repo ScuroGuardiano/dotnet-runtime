@@ -170,7 +170,7 @@ typedef VPTR(class ModuleBase)          PTR_ModuleBase;
 typedef PTR_Object _UNCHECKED_OBJECTREF;
 typedef DPTR(PTR_Object) PTR_UNCHECKED_OBJECTREF;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 class OBJECTREF;
 #else
 typedef PTR_Object OBJECTREF;

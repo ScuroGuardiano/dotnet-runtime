@@ -1099,7 +1099,12 @@ bool Compiler::fgExpandThreadLocalAccessForCall(BasicBlock** pBlock, Statement* 
 #endif
         GenTree* typeThreadStaticBlockRef =
             gtNewOperNode(GT_ADD, TYP_BYREF, threadStaticBlocksValue, typeThreadStaticBlockIndexValue);
-        GenTree* typeThreadStaticBlockValue = gtNewIndir(TYP_BYREF, typeThreadStaticBlockRef, GTF_IND_NONFAULTING);
+        // The element is an object reference (the object holding the statics of the type). It is
+        // used as a byref (the statics are at offsets from the object start), but when load
+        // reference barriers are required it must be loaded as TYP_REF, so that the barrier
+        // phase resolves it to the canonical copy of the object.
+        GenTree* typeThreadStaticBlockValue =
+            gtNewIndir(compUseLoadRefBarriers() ? TYP_REF : TYP_BYREF, typeThreadStaticBlockRef, GTF_IND_NONFAULTING);
 
         // Cache the threadStaticBlock value
         unsigned threadStaticBlockBaseLclNum         = lvaGrabTemp(true DEBUGARG("ThreadStaticBlockBase access"));

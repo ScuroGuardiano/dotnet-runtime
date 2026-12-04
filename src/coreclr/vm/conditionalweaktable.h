@@ -10,7 +10,7 @@
 class ConditionalWeakTableContainerObject;
 class ConditionalWeakTableObject;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ConditionalWeakTableContainerObject> CONDITIONAL_WEAK_TABLE_CONTAINER_REF;
 typedef REF<ConditionalWeakTableObject> CONDITIONAL_WEAK_TABLE_REF;
 #else
@@ -28,7 +28,7 @@ class ConditionalWeakTableContainerObject final : public Object
         OBJECTHANDLE depHnd;
     };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
     using ENTRYARRAYREF = REF<Array<Entry>>;
 #else
     using ENTRYARRAYREF = DPTR(Array<Entry>);

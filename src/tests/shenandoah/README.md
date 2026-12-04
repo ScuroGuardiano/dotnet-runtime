@@ -51,4 +51,15 @@ completes in one pause, so the GC needs no barriers. Knobs (hexadecimal, like ev
 | `DOTNET_GCShenStats=1` | print cycle, evacuation, barrier and pause statistics at exit (stderr) |
 | `DOTNET_GCShenVerify=1` | verify the heap, poison from-space copies and check them at pause 2 |
 | `DOTNET_GCShenAggressive=1` | evacuate every region that has garbage |
-| `DOTNET_GCShenConcurrentWindow=1` | experimental: run the mutator between the two pauses (load reference barrier; unsafe until the VM audit, stage 4) |
+| `DOTNET_GCShenConcurrentWindow=1` | run the mutator between the two pauses, with forwarded objects in the heap (needs the load reference barrier, i.e. the forked runtime; ignored with a message on a runtime that does not negotiate barriers) |
+| `DOTNET_GCShenWindowMs=N` | how long the window stays open at most (milliseconds, default 2) |
+| `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at pause 2 (legal in fully interruptible code, informational) |
+
+The `shen-window*` modes run the window with `GCShenVerify=1`: from-space copies are poisoned,
+so a reference that missed the load reference barrier (JIT or C++ VM code) makes the run fail
+(crash, `NullReferenceException`, wrong output)
+or is reported at the second pause. To find such a place, run the failing mode with
+`DOTNET_EnableCrashReport=1 DOTNET_DbgEnableMiniDump=1` and symbolize the crashing frames of the
+JSON crash report with `addr2line` on `libcoreclr.so.dbg`, or disassemble the managed method with
+`DOTNET_JitDisasm` (an access to a field loaded without a following
+`CORINFO_HELP_LOAD_REF_BARRIER` call is the bug).

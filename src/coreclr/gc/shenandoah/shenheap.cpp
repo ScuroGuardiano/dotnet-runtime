@@ -81,11 +81,16 @@ struct Config
 
 static Config g_config;
 
+// Set when the EE asked for the barrier requirements (GC_GetBarrierRequirements). A runtime
+// that does not know about the export never installs the barriers, so the concurrent
+// window must stay closed there, whatever the configuration says.
+static bool g_barrierRequirementsQueried;
+
 // Statistics (GCShenStats=1). The barrier counters are only updated when enabled.
 struct Stats
 {
     volatile int64_t cycles;            // pause 1
-    volatile int64_t windowsClosed;     // pause 2
+    volatile int64_t windowsClosed;     // pause 2 (update references), with or without a window
     volatile int64_t csetRegions;
     volatile int64_t evacuatedBytes;
     volatile int64_t freedRegions;      // dead at marking + cset
@@ -106,7 +111,7 @@ void* volatile g_lastStaleRootMethod;
 static void PrintStats()
 {
     fprintf(stderr,
-        "[shenandoah] cycles: %lld, windows closed: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
+        "[shenandoah] cycles: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
         "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots at pause 2: %lld\n"
         "[shenandoah] total pause: %lld us, max pause: %lld us\n",
         (long long)g_stats.cycles, (long long)g_stats.windowsClosed, (long long)g_stats.csetRegions,
@@ -848,6 +853,13 @@ HRESULT Heap::Initialize()
         return E_FAIL;
     }
 
+    if (g_config.concurrentWindow && !g_barrierRequirementsQueried)
+    {
+        // The runtime did not ask for the barrier requirements: it has no load reference
+        // barrier, so every cycle has to complete in one pause.
+        g_config.concurrentWindow = false;
+        GCToEEInterface::LogErrorToHost("Shenandoah GC: the runtime does not support load reference barriers, GCShenConcurrentWindow is ignored");
+    }
 
     // Reserve the heap range.
     uint64_t physical = GCToOSInterface::GetPhysicalMemoryLimit();
@@ -2672,6 +2684,7 @@ HRESULT LOCALGC_CALLCONV GC_Initialize(
 GC_EXPORT
 void LOCALGC_CALLCONV GC_GetBarrierRequirements(/* InOut */ GcBarrierRequirements* req)
 {
+    Shen::g_barrierRequirementsQueried = true;
     if ((req->Version < GC_BARRIER_REQUIREMENTS_VERSION) || !Shen::g_config.concurrentWindow)
     {
         // Without the barriers every cycle completes in one pause.

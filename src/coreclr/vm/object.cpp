@@ -982,7 +982,7 @@ OBJECTREF::OBJECTREF(const OBJECTREF & objref)
     STATIC_CONTRACT_MODE_COOPERATIVE;
     STATIC_CONTRACT_FORBID_FAULT;
 
-    VALIDATEOBJECT(objref.m_asObj);
+    VALIDATEOBJECT(ObjectRefLoadBarrier(objref.m_asObj));
 
     // !!! If this assert is fired, there are two possibilities:
     // !!! 1.  You are doing a type cast, e.g.  *(OBJECTREF*)pObj
@@ -996,7 +996,7 @@ OBJECTREF::OBJECTREF(const OBJECTREF & objref)
     {
         _ASSERTE(!"Write Barrier violation. Must use SetObjectReference() to assign OBJECTREF's into the GC heap!");
     }
-    m_asObj = objref.m_asObj;
+    m_asObj = ObjectRefLoadBarrier(objref.m_asObj);
 
     if (m_asObj != 0) {
         ENABLESTRESSHEAP();
@@ -1016,7 +1016,7 @@ OBJECTREF::OBJECTREF(const OBJECTREF *pObjref, tagVolatileLoadWithoutBarrier tag
     STATIC_CONTRACT_MODE_COOPERATIVE;
     STATIC_CONTRACT_FORBID_FAULT;
 
-    Object* objrefAsObj = VolatileLoadWithoutBarrier(&pObjref->m_asObj);
+    Object* objrefAsObj = ObjectRefLoadBarrier(VolatileLoadWithoutBarrier(&pObjref->m_asObj));
     VALIDATEOBJECT(objrefAsObj);
 
     // !!! If this assert is fired, there are two possibilities:
@@ -1057,7 +1057,7 @@ OBJECTREF::OBJECTREF(TADDR nul)
         // REVISIT_TODO: fix this, why is this constructor being used for non-null object refs?
         STATIC_CONTRACT_VIOLATION(ModeViolation);
 
-        VALIDATEOBJECT(m_asObj);
+        VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
         ENABLESTRESSHEAP();
     }
     Thread::ObjectRefNew(this);
@@ -1083,8 +1083,8 @@ OBJECTREF::OBJECTREF(Object *pObject)
     {
         _ASSERTE(!"Write Barrier violation. Must use SetObjectReference() to assign OBJECTREF's into the GC heap!");
     }
-    m_asObj = pObject;
-    VALIDATEOBJECT(m_asObj);
+    m_asObj = ObjectRefLoadBarrier(pObject);
+    VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
     if (m_asObj != 0) {
         ENABLESTRESSHEAP();
     }
@@ -1129,7 +1129,7 @@ int OBJECTREF::operator==(const OBJECTREF &objref) const
         // a separate code path for that with the correct contract protections.
         STATIC_CONTRACT_VIOLATION(ModeViolation);
 
-        VALIDATEOBJECT(objref.m_asObj);
+        VALIDATEOBJECT(ObjectRefLoadBarrier(objref.m_asObj));
 
         // !!! If this assert is fired, there are two possibilities:
         // !!! 1.  You are doing a type cast, e.g.  *(OBJECTREF*)pObj
@@ -1138,7 +1138,7 @@ int OBJECTREF::operator==(const OBJECTREF &objref) const
         // !!! 2.  There is a real GC hole here.
         // !!! Either way you need to fix the code.
         _ASSERTE(Thread::IsObjRefValid(&objref));
-        VALIDATEOBJECT(m_asObj);
+        VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
         // If this assert fires, you probably did not protect
         // your OBJECTREF and a GC might have occurred.  To
         // where the possible GC was, set a breakpoint in Thread::TriggersGC
@@ -1148,7 +1148,7 @@ int OBJECTREF::operator==(const OBJECTREF &objref) const
             ENABLESTRESSHEAP();
         }
     }
-    return m_asObj == objref.m_asObj;
+    return ObjectRefLoadBarrier(m_asObj) == ObjectRefLoadBarrier(objref.m_asObj);
 }
 
 //-------------------------------------------------------------
@@ -1167,7 +1167,7 @@ int OBJECTREF::operator!=(const OBJECTREF &objref) const
         // a separate code path for that with the correct contract protections.
         STATIC_CONTRACT_VIOLATION(ModeViolation);
 
-        VALIDATEOBJECT(objref.m_asObj);
+        VALIDATEOBJECT(ObjectRefLoadBarrier(objref.m_asObj));
 
         // !!! If this assert is fired, there are two possibilities:
         // !!! 1.  You are doing a type cast, e.g.  *(OBJECTREF*)pObj
@@ -1176,7 +1176,7 @@ int OBJECTREF::operator!=(const OBJECTREF &objref) const
         // !!! 2.  There is a real GC hole here.
         // !!! Either way you need to fix the code.
         _ASSERTE(Thread::IsObjRefValid(&objref));
-        VALIDATEOBJECT(m_asObj);
+        VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
         // If this assert fires, you probably did not protect
         // your OBJECTREF and a GC might have occurred.  To
         // where the possible GC was, set a breakpoint in Thread::TriggersGC
@@ -1187,7 +1187,7 @@ int OBJECTREF::operator!=(const OBJECTREF &objref) const
         }
     }
 
-    return m_asObj != objref.m_asObj;
+    return ObjectRefLoadBarrier(m_asObj) != ObjectRefLoadBarrier(objref.m_asObj);
 }
 
 
@@ -1200,7 +1200,7 @@ Object* OBJECTREF::operator->()
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_FORBID_FAULT;
 
-    VALIDATEOBJECT(m_asObj);
+    VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
         // If this assert fires, you probably did not protect
         // your OBJECTREF and a GC might have occurred.  To
         // where the possible GC was, set a breakpoint in Thread::TriggersGC
@@ -1212,7 +1212,7 @@ Object* OBJECTREF::operator->()
 
     // if you are using OBJECTREF directly,
     // you probably want an Object *
-    return (Object *)m_asObj;
+    return ObjectRefLoadBarrier(m_asObj);
 }
 
 
@@ -1225,7 +1225,7 @@ const Object* OBJECTREF::operator->() const
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_FORBID_FAULT;
 
-    VALIDATEOBJECT(m_asObj);
+    VALIDATEOBJECT(ObjectRefLoadBarrier(m_asObj));
         // If this assert fires, you probably did not protect
         // your OBJECTREF and a GC might have occurred.  To
         // where the possible GC was, set a breakpoint in Thread::TriggersGC
@@ -1237,7 +1237,7 @@ const Object* OBJECTREF::operator->() const
 
     // if you are using OBJECTREF directly,
     // you probably want an Object *
-    return (Object *)m_asObj;
+    return ObjectRefLoadBarrier(m_asObj);
 }
 
 
@@ -1254,7 +1254,7 @@ OBJECTREF& OBJECTREF::operator=(const OBJECTREF &objref)
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_FORBID_FAULT;
 
-    VALIDATEOBJECT(objref.m_asObj);
+    VALIDATEOBJECT(ObjectRefLoadBarrier(objref.m_asObj));
 
     // !!! If this assert is fired, there are two possibilities:
     // !!! 1.  You are doing a type cast, e.g.  *(OBJECTREF*)pObj
@@ -1271,7 +1271,7 @@ OBJECTREF& OBJECTREF::operator=(const OBJECTREF &objref)
     }
     Thread::ObjectRefAssign(this);
 
-    m_asObj = objref.m_asObj;
+    m_asObj = ObjectRefLoadBarrier(objref.m_asObj);
     if (m_asObj != 0) {
         ENABLESTRESSHEAP();
     }

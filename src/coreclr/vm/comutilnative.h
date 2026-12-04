@@ -131,13 +131,13 @@ public:
 };
 #include "poppack.h"
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<GCMemoryInfoData> GCMEMORYINFODATA;
 typedef REF<GCMemoryInfoData> GCMEMORYINFODATAREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef GCMemoryInfoData * GCMEMORYINFODATA;
 typedef GCMemoryInfoData * GCMEMORYINFODATAREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 using EnumerateConfigurationValuesCallback = void (*)(void* context, void* name, void* publicKey, GCConfigurationType type, int64_t data);
 

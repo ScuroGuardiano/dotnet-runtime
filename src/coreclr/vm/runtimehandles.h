@@ -30,7 +30,7 @@ class RuntimeExceptionHandlingClause;
 class RuntimeMethodBody;
 class RuntimeLocalVariableInfo;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<RuntimeExceptionHandlingClause> RUNTIMEEXCEPTIONHANDLINGCLAUSEREF;
 typedef REF<RuntimeMethodBody> RUNTIMEMETHODBODYREF;
 typedef REF<RuntimeLocalVariableInfo> RUNTIMELOCALVARIABLEINFOREF;
@@ -486,7 +486,7 @@ private:
 
 typedef DPTR(SignatureNative) PTR_SignatureNative;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<SignatureNative> SIGNATURENATIVEREF;
 #else
 typedef PTR_SignatureNative SIGNATURENATIVEREF;

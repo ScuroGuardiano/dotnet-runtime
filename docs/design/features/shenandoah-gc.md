@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–3 ukończone** (bariery L1–L5, L8, L10; `libclrgcshen.so` z ewakuacją, domyślnie STW), etap 4 (audyt VM, L6) w toku, patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–4 ukończone** (bariery L1–L6, L8, L10, L11; `libclrgcshen.so` z ewakuacją, domyślnie STW, okno z barierami opcjonalne i zweryfikowane zatruwaniem), następny jest etap 5 (praca współbieżna), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -72,7 +72,8 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 | L3 | `_target` delegata ładowany w `Lowering::LowerDelegateInvoke` | JIT, lowering: wywołanie LRB wstawione przed `PUTARG_*` |
 | L4 | `Interlocked.CompareExchange/Exchange` na `object` | JIT nie intrinsyfikuje (zawsze FCALL), VM: bariera CAS (§2.3) |
 | L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | konstrukcyjnie: źródło CpObj to zawsze lokal po fazie LRB (`noway_assert` w codegen) |
-| L6 | kod C++ VM czytający pola obiektów (mirrory `object.h`, statyki, sync blocki, refleksja, …) | audyt VM, etap 4 |
+| L6 | kod C++ VM czytający pola obiektów (mirrory `object.h`, statyki, sync blocki, refleksja, …) | centralnie: `OBJECTREF`/`REF<T>` w release na linux-x64 to klasa z LRB (`USE_LRB_OBJECTREFS`, `vars.hpp`); surowe odczyty poprawione ręcznie (etap 4) |
+| L11 | ładunki referencji z heapu, które JIT typuje jako `byref` (element tablicy statyk wątkowych w `fgExpandThreadLocalAccessForCall`) | JIT: przy wymaganym LRB ładunek ma typ `TYP_REF` (etap 4) |
 | L7 | kod prekompilowany (ReadyToRun) | **wyłączony** gdy LRB aktywne |
 | L8 | ręcznie pisane stuby asm czytające referencje | audyt linux-x64: brak (etap 2) |
 | L10 | nietypowane kopie masowe heap→stos/native (`Span<T>.CopyTo`, unbox `Nullable<T>`, `CopyValueClass`) | VM `InlinedMemmoveGCRefsHelper` → `GcBarrierRequirements::LoadReferenceBarrierBulkCopy` (GC zna układ obiektu źródłowego) |
@@ -273,16 +274,75 @@ Ustalenia z trybu z oknem (dlatego jest wyłączony domyślnie):
   surowo). Bez audytu VM okno grozi czytaniem nieaktualnych danych i **zgubionymi zapisami** do
   starych kopii.
 
-### Następne kroki (etap 4: audyt VM, L6)
-1. Centralne miejsce: w VM odczyt referencji z heapu przez typy `OBJECTREF`/`REF<T>` — rozważyć
-   wariant z LRB przy kopiowaniu z pola obiektu (jak `USE_CHECKED_OBJECTREFS`, ale w release),
-   uzupełniony ręcznymi poprawkami w miejscach z surowymi `Object*`/`*pStatic`.
-2. Znane miejsca: `CastCache` (`s_pTableRef`), `GenericCache`, stack trace wyjątków
-   (`StackTraceInfo`, `_stackTrace`, `_dynamicMethods`), delegaty (`_target`, `_methodBase`),
-   refleksja (`RuntimeType` cache, `LoaderAllocator` sloty kolekcjonowalnych typów), wątki
-   (`Thread` managed fields), `AssemblyLoadContext`, interop (marshalling `SafeHandle`, `StringBuilder`).
-3. Narzędzie: `GCShenConcurrentWindow=1 GCShenVerify=1 GCShenAggressive=1` + crash report
-   (`DOTNET_EnableCrashReport=1`) wskazuje kolejne miejsca; kryterium: brak crashy i naruszeń
-   zatruwania w smoke teście, `dotnet build` i testach biblioteki standardowej z oknem.
+### Etap 4 — ukończony (audyt VM, L6; okno nadal opcjonalne)
+
+Narzędzie: **zatruwanie from-space** (`GCShenVerify=1` w trybie z oknem). Po ewakuacji w pauzie 1
+nagłówek i pola starej kopii są nadpisywane wzorcem `0xBAADF00DBAADF00D` (zostaje tylko
+forwarding pointer w slocie MT). Użycie nieaktualnej referencji kończy się więc od razu: odczyt
+pola referencyjnego daje adres niekanoniczny (SIGSEGV z `si_code == SI_KERNEL`, raportowany przez
+runtime jako `NullReferenceException`), a pauza 2 sprawdza, czy każda stara kopia nadal jest
+nietknięta (zapis do niej = zgubiony zapis mutatora, `FatalError`).
+
+Co zrobiono:
+- **L6 centralnie:** na linux-x64 (`USE_LRB_OBJECTREFS` w `switches.h`) `OBJECTREF`/`REF<T>` jest
+  także w release klasą (`OBJECTREF_IS_CLASS`, dotąd tylko z `USE_CHECKED_OBJECTREFS`), a bariera
+  (`ObjectRefLoadBarrier` w `vars.hpp`: test `g_gc_lrb_state` + slow path GC) stoi w konstruktorze
+  kopiującym, w przypisaniu, w `operator->`, w porównaniach, w jawnym konstruktorze z `Object*`/`TADDR`
+  i w `STRINGREFToObject`. Każdy odczyt pola `OBJECTREF` obiektu przez kod C++ VM przechodzi więc
+  przez LRB, bez zmian w tysiącach miejsc użycia. Pliki z warunkami na `USE_CHECKED_OBJECTREFS`,
+  które dotyczą samego typu (`object.h`, `common.h`, `gcinterface.h`, `runtimehandles.h`, …), używają
+  teraz `OBJECTREF_IS_CLASS`. Maszyneria debugowa (`frames.cpp`, `threads.h`) zostaje przy
+  `USE_CHECKED_OBJECTREFS`. Slow path weryfikujący (`GCForceLoadBarriers`) pomija obiekty w trakcie
+  GC (stock GC kompaktuje, a VM czyta wtedy obiekty, np. przy skanowaniu).
+- **L11 (JIT):** rozwinięcie dostępu do statyk wątkowych (`fgExpandThreadLocalAccessForCall`)
+  wczytywało element `object[]` tablicy TLS (obiekt ze statykami typu) jako `TYP_BYREF`, więc faza
+  LRB go pomijała. Kod czytał wtedy statyki wątkowe ze starej kopii. Objaw: `ArrayPool.Shared`
+  (TLS) przy interpolacji stringów → `NullReferenceException` w trybie okno+verify. Przy wymaganym
+  LRB ładunek ma teraz typ `TYP_REF`.
+- **L6 ręcznie:** surowe odczyty tej samej tablicy w VM (`GetThreadLocalStaticBase`,
+  `GetThreadLocalStaticBaseNoCreate`) i boksu statyki wątkowej typu wartościowego
+  (`Thread::GetStaticFieldAddrNoCreate`, profiler) przechodzą przez `ObjectRefLoadBarrier`.
+  Przegląd surowych `*(Object**)` w VM: pozostałe trafienia albo budują `OBJECTREF` (bariera
+  w konstruktorze), albo czytają korzenie (argumenty na stosie, uchwyty), które GC aktualizuje
+  w pauzie 1, albo tylko porównują z `NULL`.
+- **Bezpieczeństwo konfiguracji:** oficjalny runtime nie wywołuje `GC_GetBarrierRequirements`, więc
+  nie ma barier. GC otwiera okno tylko wtedy, gdy EE zapytał o wymagania (i je przyjął, inaczej
+  start się nie udaje). W przeciwnym razie `GCShenConcurrentWindow` jest ignorowane z komunikatem
+  (tryb `shen-official-window`). Statystyka „windows closed” nazywa się teraz „update-refs phases”
+  (liczy pauzy 2 także bez okna).
+- **Testy:** nowy test `vm` w LrbSmoke (`VmPaths.cs`): refleksja (`FieldInfo`, `MethodInfo.Invoke`,
+  `Activator`), wyjątki (filtry, rethrow, `AggregateException`, wyjątki runtime'u), sync blocki
+  (`lock` z rywalizacją, `Monitor.Wait/Pulse`, stabilność `GetHashCode` po relokacji),
+  `DynamicMethod`, `Expression.Compile` (kompilowane i interpretowane), `Regex` Compiled,
+  marshaling (`DllImport` ze stringami i tablicami, `StructureToPtr`/`PtrToStructure`), `GCHandle`
+  (wszystkie typy), `ConditionalWeakTable`, finalizery ze wskrzeszeniem, `System.Text.Json`,
+  `dynamic`, `[ThreadStatic]`/`ThreadLocal`/`AsyncLocal` na 4 wątkach, `MakeGenericType`,
+  `Array.Copy` z rzutowaniem, `ValueType.Equals`, `Enum`, internowanie stringów.
+  `run-smoke.sh` ma 10 nowych trybów okna: `shen-window` (bez verify), `shen-window-verify`,
+  `-fullopts`, `-minopts`, `-osr`, `-small` (budżet 512 KB), `-long` (okno 20 ms),
+  `shen-official-window` oraz `checked-jit-window-verify` i `checked-jit-window-stress` (JitStress=2).
+
+Wyniki: `run-smoke.sh` — **wszystkie tryby zielone** (32, z checked JIT), wynik identyczny
+z oficjalnym runtime. W trybie okno+verify+aggressive: ~2,8 mln wywołań slow path LRB i ~1,1 mln
+rozwiązanych forwardingów na przebieg, 0 naruszeń zatruwania. Z budżetem 256 KB ~720 cykli z oknem
+na przebieg. `dotnet build` (MSBuild + Roslyn, `--no-incremental`, bez serwerów kompilacji) na
+forku z oknem+verify+aggressive: 3 przebiegi bez błędów plus jeden z budżetem 256 KB, a zbudowana
+aplikacja daje wynik identyczny z oficjalnym runtime.
+
+Dlaczego okno jest nadal **opcjonalne** (`GCShenConcurrentWindow=1`): wymaga barier, a te
+wyłączają ReadyToRun (L7), więc start aplikacji jest wolniejszy. Samo okno daje niewiele: pauza 1
+nadal robi marking i ewakuację. Opłaci się dopiero przy pracy współbieżnej (etap 5), wtedy też
+zmieni się domyślna wartość.
+
+Znane ograniczenia: DAC/debugger czyta pamięć procesu bezpośrednio i w czasie okna może zobaczyć
+starą kopię obiektu (tylko odczyt, dane sprzed ewakuacji). Interpreter i runtime async są nadal
+odrzucane (§2.4).
+
+### Następne kroki (etap 5: praca współbieżna)
+1. Współbieżny marking: incremental-update na write-watch (§2.1) + pauza końcowa (doskanowanie
+   brudnych kart, korzenie).
+2. Współbieżna ewakuacja: LRB ewakuuje sam (CAS na forwarding pointer w slocie MT), wątek GC
+   ewakuuje cset równolegle z mutatorem. Zatruwanie zastępuje wtedy weryfikacja po CAS.
+3. Współbieżny update-refs z doskanowaniem stron brudnych w final-update-refs.
 
 Etap 5 zamienia wnętrza pauz na pracę współbieżną.

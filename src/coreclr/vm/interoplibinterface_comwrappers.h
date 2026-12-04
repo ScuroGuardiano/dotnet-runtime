@@ -115,7 +115,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 using MOWHOLDERREF = REF<ManagedObjectWrapperHolderObject>;
 using NATIVEOBJECTWRAPPERREF = REF<NativeObjectWrapperObject>;
 using REFTRACKEROBJECTWRAPPERREF = REF<ReferenceTrackerNativeObjectWrapperObject>;

@@ -804,7 +804,7 @@ typedef DPTR(PTRArray)  PTR_PTRArray;
 
 class StringObject;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ArrayBase>  BASEARRAYREF;
 typedef REF<I1Array>    I1ARRAYREF;
 typedef REF<I2Array>    I2ARRAYREF;
@@ -822,7 +822,7 @@ typedef REF<CHARArray>  CHARARRAYREF;
 typedef REF<PTRArray>   PTRARRAYREF;  // Warning: Use PtrArray only for single dimensional arrays, not multidim arrays.
 typedef REF<StringObject> STRINGREF;
 
-#else   // USE_CHECKED_OBJECTREFS
+#else   // OBJECTREF_IS_CLASS
 
 typedef PTR_ArrayBase   BASEARRAYREF;
 typedef PTR_I1Array     I1ARRAYREF;
@@ -841,7 +841,7 @@ typedef PTR_CHARArray   CHARARRAYREF;
 typedef PTR_PTRArray    PTRARRAYREF;  // Warning: Use PtrArray only for single dimensional arrays, not multidim arrays.
 typedef PTR_StringObject STRINGREF;
 
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 
 #include <poppack.h>
@@ -1242,7 +1242,7 @@ public:
 
 typedef DPTR(class CultureInfoBaseObject) PTR_CultureInfoBaseObject;
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<SynchronizationContextObject> SYNCHRONIZATIONCONTEXTREF;
 typedef REF<ExecutionContextObject> EXECUTIONCONTEXTREF;
 typedef REF<CultureInfoBaseObject> CULTUREINFOBASEREF;
@@ -1504,7 +1504,7 @@ public:
     uintptr_t m_taggedHandle;
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 
 typedef REF<ReflectModuleBaseObject> REFLECTMODULEBASEREF;
 
@@ -1554,7 +1554,7 @@ inline STRINGREF ArgSlotToString(ARG_SLOT s)
     return ObjectToSTRINGREF ((StringObject*)v);
 }
 
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 
 typedef PTR_ReflectModuleBaseObject REFLECTMODULEBASEREF;
 typedef PTR_ReflectClassBaseObject REFLECTCLASSBASEREF;
@@ -1571,7 +1571,7 @@ typedef PTR_AssemblyNameBaseObject ASSEMBLYNAMEREF;
 #define StringToArgSlot(objref) ((ARG_SLOT)(SIZE_T)(objref))
 #define ArgSlotToString(s)    ((STRINGREF)(SIZE_T)(s))
 
-#endif //USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 #define PtrToArgSlot(ptr) ((ARG_SLOT)(SIZE_T)(ptr))
 #define ArgSlotToPtr(s)   ((LPVOID)(SIZE_T)(s))
@@ -1626,7 +1626,7 @@ public:
     static void ReleaseAllData(OBJECTREF oref);
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ComObject> COMOBJECTREF;
 #else
 typedef ComObject*     COMOBJECTREF;
@@ -1662,7 +1662,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<UnknownWrapper> UNKNOWNWRAPPEROBJECTREF;
 #else
 typedef UnknownWrapper*     UNKNOWNWRAPPEROBJECTREF;
@@ -1698,7 +1698,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<DispatchWrapper> DISPATCHWRAPPEROBJECTREF;
 #else
 typedef DispatchWrapper*     DISPATCHWRAPPEROBJECTREF;
@@ -1734,7 +1734,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<VariantWrapper> VARIANTWRAPPEROBJECTREF;
 #else
 typedef VariantWrapper*     VARIANTWRAPPEROBJECTREF;
@@ -1770,7 +1770,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ErrorWrapper> ERRORWRAPPEROBJECTREF;
 #else
 typedef ErrorWrapper*     ERRORWRAPPEROBJECTREF;
@@ -1817,7 +1817,7 @@ public:
 #include <poppack.h>
 #endif // !ALIGN_ACCESS && !FEATURE_64BIT_ALIGNMENT
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<CurrencyWrapper> CURRENCYWRAPPEROBJECTREF;
 #else
 typedef CurrencyWrapper*     CURRENCYWRAPPEROBJECTREF;
@@ -1852,7 +1852,7 @@ public:
     }
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<BStrWrapper> BSTRWRAPPEROBJECTREF;
 #else
 typedef BStrWrapper*     BSTRWRAPPEROBJECTREF;
@@ -1910,11 +1910,11 @@ private:
 #define OFFSETOF__DelegateObject__methodPtr       (OFFSETOF__DelegateObject__target + TARGET_POINTER_SIZE /* _target */ + TARGET_POINTER_SIZE /* _methodBase */)
 #define OFFSETOF__DelegateObject__methodPtrAux    (OFFSETOF__DelegateObject__methodPtr + TARGET_POINTER_SIZE /* _methodPtr */)
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<DelegateObject> DELEGATEREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef DelegateObject* DELEGATEREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 
 struct StackTraceElement;
@@ -2111,11 +2111,11 @@ protected:
     LoaderAllocator * m_nativeLoaderAllocator;
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<LoaderAllocatorScoutObject> LOADERALLOCATORSCOUTREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef LoaderAllocatorScoutObject* LOADERALLOCATORSCOUTREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 class LoaderAllocatorObject : public Object
 {
@@ -2154,12 +2154,12 @@ protected:
     OBJECTREF   m_methodInstantiationsTable;
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<LoaderAllocatorObject> LOADERALLOCATORREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef DPTR(LoaderAllocatorObject) PTR_LoaderAllocatorObject;
 typedef PTR_LoaderAllocatorObject LOADERALLOCATORREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 #endif // FEATURE_COLLECTIBLE_TYPES
 
@@ -2496,11 +2496,11 @@ private:
 };
 #include "poppack.h"
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ContractExceptionObject> CONTRACTEXCEPTIONREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef PTR_ContractExceptionObject CONTRACTEXCEPTIONREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 //===============================================================================
 // #NullableFeature
@@ -2584,10 +2584,10 @@ private:
     void* ValueAddr(MethodTable* nullableMT);
 };
 
-#ifdef USE_CHECKED_OBJECTREFS
+#ifdef OBJECTREF_IS_CLASS
 typedef REF<ExceptionObject> EXCEPTIONREF;
-#else // USE_CHECKED_OBJECTREFS
+#else // OBJECTREF_IS_CLASS
 typedef PTR_ExceptionObject EXCEPTIONREF;
-#endif // USE_CHECKED_OBJECTREFS
+#endif // OBJECTREF_IS_CLASS
 
 #endif // _OBJECT_H_

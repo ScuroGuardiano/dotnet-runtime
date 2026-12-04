@@ -398,6 +398,13 @@ Object* LOCALGC_CALLCONV VerifyingLoadReferenceBarrierSlow(Object* obj)
         InterlockedIncrement64(&s_gc_lrb_slow_calls);
     }
 
+    // VM code copies object references during the stock GC's pauses too (GC callbacks),
+    // when objects may be in the middle of being compacted: nothing to verify then.
+    if (GCHeapUtilities::IsGCInProgress())
+    {
+        return obj;
+    }
+
     // The fast path filters out null. Any other value must be a well-formed object.
     MethodTable* pMT = obj->GetGCSafeMethodTable();
     if ((pMT == nullptr) || !pMT->SanityCheck())
