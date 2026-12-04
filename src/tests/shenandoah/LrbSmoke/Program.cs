@@ -43,6 +43,7 @@ static class Program
             Run("bulk-copies", BulkCopies.Run);
             Run("cas-contention", CasContention.Run);
             Run("vm", VmPaths.Run);
+            Run("memory-pressure", MemoryPressure.Run);
         }
 
         Console.WriteLine(s_failures == 0 ? "PASS" : $"FAILURES: {s_failures}");

@@ -50,7 +50,7 @@ run_mode() {
         tail -20 "$err"
         failed=1
     else
-        echo "ok    $name $(grep -h '^\[GC\] load reference barrier' "$err" || true)$(grep -h '^\[shenandoah\] cycles' "$err" | cut -d, -f1,3,4 || true)"
+        echo "ok    $name $(grep -h '^\[GC\] load reference barrier' "$err" || true)$(grep -h '^\[shenandoah\] cycles' "$err" | cut -d, -f1-4 || true)"
     fi
 }
 
@@ -74,23 +74,36 @@ run_mode shen-verify-aggressive  "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1
 run_mode shen-small-budget       "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCgen0size=0x80000
 run_mode shen-fullopts           "$work/fork" "${shen[@]}" DOTNET_GCShenAggressive=1 DOTNET_TieredCompilation=0
 run_mode shen-hard-limit         "$work/fork" "${shen[@]}" DOTNET_GCHeapHardLimit=0x10000000
+run_mode shen-pressure           "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCHeapHardLimit=0xA000000
 run_mode shen-official           "$official_root" "${shen_official[@]}"
 run_mode shen-official-verify    "$official_root" "${shen_official[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 
-# Window mode: the cycle is split into two pauses and the mutator runs between them with
-# forwarded objects in the heap (needs the barriers, i.e. the forked runtime). With
-# GCShenVerify=1 the from-space copies are poisoned, so any use of a stale reference
-# crashes (or is reported at the second pause) instead of silently reading old data.
-win=("${shen[@]}" DOTNET_GCShenConcurrentWindow=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1)
-run_mode shen-window             "$work/fork" "${shen[@]}" DOTNET_GCShenConcurrentWindow=1
-run_mode shen-window-verify      "$work/fork" "${win[@]}"
-run_mode shen-window-fullopts    "$work/fork" "${win[@]}" DOTNET_TieredCompilation=0
-run_mode shen-window-minopts     "$work/fork" "${win[@]}" DOTNET_JITMinOpts=1
-run_mode shen-window-osr         "$work/fork" "${win[@]}" DOTNET_TC_OnStackReplacement_InitialCounter=1 DOTNET_OSR_HitLimit=1
-run_mode shen-window-small       "$work/fork" "${win[@]}" DOTNET_GCgen0size=0x80000
-run_mode shen-window-long        "$work/fork" "${win[@]}" DOTNET_GCShenWindowMs=0x14
-# The official runtime has no barriers: the window must be refused there, not opened.
-run_mode shen-official-window    "$official_root" "${shen_official[@]}" DOTNET_GCShenConcurrentWindow=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
+# Concurrent mode: marking, evacuation and reference updating run concurrently with the
+# mutator on the control thread (needs the barriers, i.e. the forked runtime). With
+# GCShenVerify=1 the marking and the heap are verified at every cycle and the from-space
+# copies are poisoned, so any use of a stale reference crashes (or is reported at final
+# update refs) instead of silently reading old data. GCShenInducedConcurrent=1 makes
+# GC.Collect wait for a concurrent cycle (the test calls it often); without it GC.Collect
+# finishes the running cycle in a pause (degenerated cycle).
+conc=("${shen[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1)
+ind=("${conc[@]}" DOTNET_GCShenInducedConcurrent=1)
+run_mode shen-conc               "$work/fork" "${shen[@]}" DOTNET_GCShenConcurrent=1
+run_mode shen-conc-verify        "$work/fork" "${conc[@]}"
+run_mode shen-conc-induced       "$work/fork" "${ind[@]}"
+run_mode shen-conc-continuous    "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1
+run_mode shen-conc-phase-delay   "$work/fork" "${ind[@]}" DOTNET_GCShenPhaseDelayMs=2
+run_mode shen-conc-stw-mark      "$work/fork" "${ind[@]}" DOTNET_GCShenStwMark=1
+run_mode shen-conc-fullopts      "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TieredCompilation=0
+run_mode shen-conc-minopts       "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JITMinOpts=1
+run_mode shen-conc-osr           "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TC_OnStackReplacement_InitialCounter=1 DOTNET_OSR_HitLimit=1
+run_mode shen-conc-small         "$work/fork" "${ind[@]}" DOTNET_GCgen0size=0x80000
+run_mode shen-conc-hard-limit    "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x10000000
+# GC.Collect (stop-the-world by default) makes the running cycle degenerate in whatever
+# phase it is; the memory-pressure test makes allocations fail during the cycles.
+run_mode shen-conc-degenerate    "$work/fork" "${conc[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenPhaseDelayMs=1
+run_mode shen-conc-pressure      "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x8000000
+# The official runtime has no barriers: the concurrent mode must be refused there.
+run_mode shen-official-conc      "$official_root" "${shen_official[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 
 if [[ -n "$checked_jit_dir" ]]; then
     run_mode checked-jit-lrb             "$work/fork-checked-jit" "${lrb[@]}"
@@ -99,8 +112,8 @@ if [[ -n "$checked_jit_dir" ]]; then
         run_mode "checked-jit-lrb-jitstress-$stress" "$work/fork-checked-jit" "${lrb[@]}" DOTNET_JitStress=$stress DOTNET_TieredCompilation=0
     done
     run_mode checked-jit-lrb-splittrees  "$work/fork-checked-jit" "${lrb[@]}" DOTNET_JitStressModeNames="STRESS_SPLIT_TREES_RANDOMLY STRESS_SPLIT_TREES_REMOVE_COMMAS" DOTNET_TieredCompilation=0
-    run_mode checked-jit-window-verify   "$work/fork-checked-jit" "${win[@]}" DOTNET_TieredCompilation=0
-    run_mode checked-jit-window-stress   "$work/fork-checked-jit" "${win[@]}" DOTNET_JitStress=2 DOTNET_TieredCompilation=0
+    run_mode checked-jit-conc-verify     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TieredCompilation=0
+    run_mode checked-jit-conc-stress     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitStress=2 DOTNET_TieredCompilation=0
 fi
 
 exit $failed

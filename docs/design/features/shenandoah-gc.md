@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–4 ukończone** (bariery L1–L6, L8, L10, L11; `libclrgcshen.so` z ewakuacją, domyślnie STW, okno z barierami opcjonalne i zweryfikowane zatruwaniem), następny jest etap 5 (praca współbieżna), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–5 ukończone** (bariery L1–L6, L8, L10, L11; `libclrgcshen.so` z regionami i ewakuacją; z `GCShenConcurrent=1` współbieżny marking, współbieżna ewakuacja i współbieżny update-refs, zweryfikowane zatruwaniem i weryfikacją markingu; domyślnie cykl STW), następny jest etap 6 (heurystyki, Full GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -31,9 +31,9 @@ pauzy nie zależą od rozmiaru heapu. Kluczowe mechanizmy:
                     wybór collection set (cset) z pominięciem regionów z pinami,
                     ewakuacja korzeni, gc_state=EVACUATION|HAS_FORWARDED
  concurrent evac -> wątki GC kopiują żywe obiekty z cset; mutator robi to samo w LRB (wyścig CAS-em)
-[init-update-refs STW] (krótka) -> gc_state=UPDATE_REFS|HAS_FORWARDED, reset write-watch
+[init-update-refs STW] (krótka) -> koniec ewakuacji (LRB tylko rozwiązuje forwarding), update-watermark = top
  concurrent update-refs -> poprawianie pól heapu (CAS F->T) do update-watermark regionu
-[final-update-refs STW] -> korzenie + strony brudne od init-update-refs, gc_state=0, zwrot regionów cset
+[final-update-refs STW] -> strony brudne od final-mark (kopie heap→heap) + korzenie, gc_state=0, zwrot regionów cset
 ```
 Degenerated GC (STW dokończenie bieżącego cyklu) i Full GC (STW mark-compact) jako fallback
 przy porażce alokacji/ewakuacji — tak jak w Shenandoah.
