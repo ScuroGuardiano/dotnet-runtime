@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etap 1 ukończony** (infrastruktura barier, L1–L4), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–3 ukończone** (bariery L1–L5, L8, L10; `libclrgcshen.so` z ewakuacją, domyślnie STW), etap 4 (audyt VM, L6) w toku, patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -218,19 +218,71 @@ Kompletność sprawdzi tryb „poison from-space" w etapie 4.
 - **Testy:** nowy test `bulk-copies`; 15/15 trybów `run-smoke.sh` zielonych, około 9,1M wywołań
   LRB i 9 kopii masowych poza heap na przebieg.
 
-### Następne kroki (etap 3)
-`libclrgcshen.so`. Bariera ma działać z mutatorem już w etapie 3, więc cykl ma dwie pauzy:
-1. **Pauza 1 (STW):**
-   - mark z korzeni, finalizacja, weak/dependent handles, sync blocki;
-   - „coalesce & fill" martwych zakresów obiektami free;
-   - wybór cset (regiony bez pinów, z dużą ilością śmieci) i ewakuacja wszystkich żywych obiektów cset;
-   - aktualizacja korzeni (stosy, handle, kolejka finalizacji);
-   - start mutatora z `HAS_FORWARDED`.
-2. **Okno:** heap zawiera wskaźniki from-space, każdy load przechodzi przez LRB, które tylko
-   rozwiązuje forwarding.
-3. **Pauza 2 (STW, update-refs):**
-   - przejście po wszystkich obiektach poza cset i poprawienie slotów;
-   - weryfikacja, że żaden korzeń nie wskazuje w cset (wykrywa pominięte LRB);
-   - zwolnienie cset i wyczyszczenie `HAS_FORWARDED`.
+### Etap 3 — ukończony (tryb STW domyślny, okno eksperymentalne)
+
+`src/coreclr/gc/shenandoah/shenheap.{h,cpp}` → `libclrgcshen.so` (target `clrgcshen` w
+`gc/CMakeLists.txt`, tylko linux-x64; dzieli z klasycznym GC tablicę handli, `gcscan`, `gcconfig`,
+ale nie `gc.cpp`). Uruchamianie: `DOTNET_GCName=libclrgcshen.so` (plik w katalogu runtime) albo
+`DOTNET_GCPath=/ścieżka/libclrgcshen.so`.
+
+- **Heap:** rezerwacja `clamp(2×RAM, 16 GB, 256 GB)` (albo `GCRegionRange`), regiony 4 MB
+  (Free/Regular/Pinned(POH)/Humongous start+cont), bitmapa marków 1 bit / 8 B, karty i card bundles
+  w pełni zacommitowane (bariera zapisu ich nie używa: `ephemeral_low = ephemeral_high = ~0`, ale
+  helpery EE do bulk copy piszą karty), limit commitu = `GCHeapHardLimit` albo RAM.
+- **Alokacja:** chunki 8 KB dla kontekstów alokacji (koniec kontekstu 16 B przed końcem chunka, więc
+  przy wycofaniu zawsze jest miejsce na obiekt free), obiekty ≥ 4 KB/LOH bezpośrednio, ≥ 2 MB jako
+  humongous; zerowanie poza lockiem i tylko w regionach używanych wcześniej; rejestracja
+  finalizowalnych w `Alloc`; początki chunków zapisywane w regionie (dla wyszukiwania obiektu
+  współbieżnie z alokacją). Budżet: `max(GCgen0size albo 32 MB, żywe po ostatnim cyklu)`.
+- **Pauza 1:** wycofanie kontekstów, mark (kolejność jak w klasycznym GC: korzenie → f-reachable →
+  handle → dependent handles → short weak → finalizacja → ponowny mark → long weak → sync blocki),
+  zwolnienie martwych regionów, wybór cset (Regular, bez pinów, śmieci ≥ `GCShenGarbagePercent`
+  (25), suma żywych ≤ (wolne − 1)·R/2 — zawsze się mieści), wypełnienie martwych przerw obiektami
+  free, ewakuacja (kopia z nagłówkiem, forwarding `kopia | 0b10` w slocie MT), aktualizacja korzeni
+  (stosy z interior pointerami, wszystkie handle, kolejki finalizacji), `tams = top`.
+- **Pauza 2:** aktualizacja wszystkich slotów w regionach spoza cset, ponowna aktualizacja korzeni,
+  zwolnienie cset.
+- **Tryby:** domyślnie (`GCShenConcurrentWindow=0`) pauza 2 następuje od razu po pauzie 1 — GC nie
+  żąda barier, więc **działa także na oficjalnym, niezmodyfikowanym runtime 10.0.15** (R2R włączone).
+  `GCShenConcurrentWindow=1` zostawia mutator w oknie z `HAS_FORWARDED` (zamyka je wątek kontrolny po
+  `GCShenWindowMs` (2) ms albo alokacja 1/`GCShenWindowBudgetDivisor` (4) budżetu).
+- **Diagnostyka:** `GCShenStats=1` (statystyki na stderr przy wyjściu), `GCShenVerify=1` (weryfikacja
+  heapu przed markiem i po pauzie 2, **zatruwanie from-space**: nagłówek i pola starej kopii →
+  `0xBAADF00DBAADF00D`, w pauzie 2 sprawdzenie, że nikt nie pisał do starych kopii),
+  `GCShenVerify=2` (dodatkowo wypisuje korzenie stosu wskazujące w cset w pauzie 2),
+  `GCShenAggressive=1` (cset = każdy region ze śmieciami). Konserwatywne skanowanie stosu jest
+  odrzucane przy starcie (konserwatywnych korzeni nie da się aktualizować).
+
+Wyniki (`run-smoke.sh`, 22 tryby zielone): fork + nowy GC (domyślnie, verify+aggressive, budżet
+512 KB, FullOpts, hard limit 256 MB) oraz **oficjalny runtime + nowy GC** (`GCPath`, też z verify):
+~381 cykli na przebieg, ~740 regionów cset, ~100 MB ewakuowanych. Dodatkowo `dotnet build`
+(MSBuild + Roslyn, oficjalne SDK 10.0.404) z nowym GC w trybach domyślnym, verify+aggressive i z
+małym budżetem: kompilacja bez błędów, zbudowana aplikacja przechodzi testy.
+
+Ustalenia z trybu z oknem (dlatego jest wyłączony domyślnie):
+- LRB faktycznie pracuje: ~0,9–1,2 mln rozwiązań forwardingu na przebieg smoke testu, bariera
+  bulk copy poprawia referencje (48 na przebieg); smoke test przechodzi w trybach domyślnym,
+  FullOpts i aggressive.
+- **Korzenie stosu wskazujące w cset w pauzie 2 są legalne:** w kodzie *fully interruptible*
+  (np. Instrumented Tier0) wątek może się zatrzymać między `tmp = [heap]` a `tmp = LRB(tmp)`, a `tmp`
+  jest raportowany jako żywy. Pauza 2 i tak go aktualizuje, więc to nie błąd; wykrywanie
+  pominiętych barier robi zatruwanie from-space, nie weryfikacja korzeni.
+- **L6 jest realne:** zatruwanie od razu znalazło `CastCache::TryGet` (VM czyta tablicę cache
+  rzutowań przez `*s_pTableRef`, czyli surowo ze statyka w heapie), a w trybie MinOpts / z długim
+  oknem crash przy formatowaniu stack trace wyjątku (kod VM czyta/pisze `_stackTrace` wyjątku
+  surowo). Bez audytu VM okno grozi czytaniem nieaktualnych danych i **zgubionymi zapisami** do
+  starych kopii.
+
+### Następne kroki (etap 4: audyt VM, L6)
+1. Centralne miejsce: w VM odczyt referencji z heapu przez typy `OBJECTREF`/`REF<T>` — rozważyć
+   wariant z LRB przy kopiowaniu z pola obiektu (jak `USE_CHECKED_OBJECTREFS`, ale w release),
+   uzupełniony ręcznymi poprawkami w miejscach z surowymi `Object*`/`*pStatic`.
+2. Znane miejsca: `CastCache` (`s_pTableRef`), `GenericCache`, stack trace wyjątków
+   (`StackTraceInfo`, `_stackTrace`, `_dynamicMethods`), delegaty (`_target`, `_methodBase`),
+   refleksja (`RuntimeType` cache, `LoaderAllocator` sloty kolekcjonowalnych typów), wątki
+   (`Thread` managed fields), `AssemblyLoadContext`, interop (marshalling `SafeHandle`, `StringBuilder`).
+3. Narzędzie: `GCShenConcurrentWindow=1 GCShenVerify=1 GCShenAggressive=1` + crash report
+   (`DOTNET_EnableCrashReport=1`) wskazuje kolejne miejsca; kryterium: brak crashy i naruszeń
+   zatruwania w smoke teście, `dotnet build` i testach biblioteki standardowej z oknem.
 
 Etap 5 zamienia wnętrza pauz na pracę współbieżną.

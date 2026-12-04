@@ -119,6 +119,32 @@ if(FEATURE_STANDALONE_GC)
   target_link_libraries(clrgc PRIVATE ${GC_LINK_LIBRARIES})
   install_clr(TARGETS clrgc DESTINATIONS . COMPONENT runtime)
 
+  # clrgcshen is the Shenandoah-style region GC (needs the load reference barrier,
+  # which is only implemented for linux-x64). It shares the handle table, the scanning
+  # helpers and the configuration with the stock GC, but not gc.cpp.
+  if (CLR_CMAKE_TARGET_ARCH_AMD64 AND CLR_CMAKE_TARGET_LINUX)
+    set(GC_SHEN_SOURCES
+      gceventstatus.cpp
+      gcconfig.cpp
+      gccommon.cpp
+      gcscan.cpp
+      handletable.cpp
+      handletablecore.cpp
+      handletablescan.cpp
+      objecthandle.cpp
+      softwarewritewatch.cpp
+      gchandletable.cpp
+      gcbridge.cpp
+      handletablecache.cpp
+      shenandoah/shenheap.cpp)
+    convert_to_absolute_path(GC_SHEN_SOURCES ${GC_SHEN_SOURCES})
+    add_library_clr(clrgcshen SHARED ${GC_SHEN_SOURCES})
+    add_dependencies(clrgcshen eventing_headers)
+    target_link_libraries(clrgcshen PRIVATE gc_pal minipal)
+    target_link_options(clrgcshen PRIVATE -Wl,-z,defs)
+    install_clr(TARGETS clrgcshen DESTINATIONS . COMPONENT runtime)
+  endif (CLR_CMAKE_TARGET_ARCH_AMD64 AND CLR_CMAKE_TARGET_LINUX)
+
   add_definitions(-DBUILD_AS_STANDALONE)
   add_definitions(-DFEATURE_CONSERVATIVE_GC)
 

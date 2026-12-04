@@ -24,6 +24,7 @@ make_overlay() {
     cp -a "$official_root/shared/Microsoft.NETCore.App/$runtime_version" "$dest/shared/Microsoft.NETCore.App/"
     cp "$fork_bin/libcoreclr.so" "$dest/shared/Microsoft.NETCore.App/$runtime_version/"
     cp "$jit_dir/libclrjit.so" "$dest/shared/Microsoft.NETCore.App/$runtime_version/"
+    cp "$fork_bin/libclrgcshen.so" "$dest/shared/Microsoft.NETCore.App/$runtime_version/"
 }
 
 make_overlay "$work/fork" "$fork_bin"
@@ -49,11 +50,12 @@ run_mode() {
         tail -20 "$err"
         failed=1
     else
-        echo "ok    $name $(grep -h 'load reference barrier' "$err" || true)"
+        echo "ok    $name $(grep -h 'load reference barrier' "$err" || true)$(grep -h '^\[shenandoah\] cycles' "$err" | cut -d, -f1,3,4 || true)"
     fi
 }
 
 lrb=(DOTNET_GCForceLoadBarriers=1 DOTNET_GCLoadBarrierStats=1)
+export DOTNET_GCShenStats=1
 
 run_mode fork-plain              "$work/fork"
 run_mode fork-lrb                "$work/fork" "${lrb[@]}"
@@ -62,6 +64,18 @@ run_mode fork-lrb-fullopts       "$work/fork" "${lrb[@]}" DOTNET_TieredCompilati
 run_mode fork-lrb-minopts        "$work/fork" "${lrb[@]}" DOTNET_JITMinOpts=1
 run_mode fork-lrb-server-gc      "$work/fork" "${lrb[@]}" DOTNET_gcServer=1
 run_mode fork-lrb-osr            "$work/fork" "${lrb[@]}" DOTNET_TC_OnStackReplacement_InitialCounter=1 DOTNET_OSR_HitLimit=1
+
+# The Shenandoah-style GC (libclrgcshen.so). Default: every cycle completes in one pause
+# (no barriers required), so it also runs on the official runtime.
+shen=(DOTNET_GCName=libclrgcshen.so)
+shen_official=(DOTNET_GCPath="$(realpath "$fork_bin/libclrgcshen.so")")
+run_mode shen                    "$work/fork" "${shen[@]}"
+run_mode shen-verify-aggressive  "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
+run_mode shen-small-budget       "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCgen0size=0x80000
+run_mode shen-fullopts           "$work/fork" "${shen[@]}" DOTNET_GCShenAggressive=1 DOTNET_TieredCompilation=0
+run_mode shen-hard-limit         "$work/fork" "${shen[@]}" DOTNET_GCHeapHardLimit=0x10000000
+run_mode shen-official           "$official_root" "${shen_official[@]}"
+run_mode shen-official-verify    "$official_root" "${shen_official[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 
 if [[ -n "$checked_jit_dir" ]]; then
     run_mode checked-jit-lrb             "$work/fork-checked-jit" "${lrb[@]}"
