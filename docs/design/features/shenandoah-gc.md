@@ -338,11 +338,108 @@ Znane ograniczenia: DAC/debugger czyta pamięć procesu bezpośrednio i w czasie
 starą kopię obiektu (tylko odczyt, dane sprzed ewakuacji). Interpreter i runtime async są nadal
 odrzucane (§2.4).
 
-### Następne kroki (etap 5: praca współbieżna)
-1. Współbieżny marking: incremental-update na write-watch (§2.1) + pauza końcowa (doskanowanie
-   brudnych kart, korzenie).
-2. Współbieżna ewakuacja: LRB ewakuuje sam (CAS na forwarding pointer w slocie MT), wątek GC
-   ewakuuje cset równolegle z mutatorem. Zatruwanie zastępuje wtedy weryfikacja po CAS.
-3. Współbieżny update-refs z doskanowaniem stron brudnych w final-update-refs.
+### Etap 5 — ukończony (praca współbieżna, `GCShenConcurrent=1`)
 
-Etap 5 zamienia wnętrza pauz na pracę współbieżną.
+Cykl (`RunCycle` w `shenheap.cpp`) wykonuje wątek kontrolny GC, gdy włączony jest tryb
+`GCShenConcurrent=1` (dawny `GCShenConcurrentWindow=1` jest jego aliasem). Bez tego trybu albo bez
+barier (oficjalny runtime) te same fazy wykonują się w jednej pauzie na wątku, który zażądał cyklu.
+
+| Faza | Rodzaj | Co robi |
+|---|---|---|
+| init mark | pauza | wycofanie kontekstów alokacji, `markTams = top`, skan korzeni (stosy, kolejka f-reachable, handle), wyczyszczenie i włączenie software write watch (SWW) |
+| concurrent mark | współbieżnie | trace z bitmapą marków w toku; obiekty ≥ `markTams` są żywe niejawnie i nie są śledzone; dwa przebiegi precleanu (strony brudne wg SWW) |
+| final mark | pauza | mark i trace obiektów zaalokowanych w czasie markingu, strony brudne, korzenie ponownie, dependent handles, short weak, finalizacja, long weak, sync blocki; zwolnienie martwych regionów; zamiana bitmap (marking → complete), `tams = top`; wybór cset i rezerwa regionów ewakuacji; ewakuacja i aktualizacja korzeni; `HAS_FORWARDED`, `g_evacuationInProgress` |
+| concurrent evacuation | współbieżnie | wątek GC kopiuje żywe obiekty cset; mutator robi to samo w slow path LRB; wygrywa CAS na slocie MT, przegrana kopia staje się obiektem free |
+| concurrent coalescing | współbieżnie | martwe przerwy w `[start, tams)` pozostałych regionów → obiekty free (typy martwych obiektów mogą zostać wyładowane, regiony muszą być parsowalne) |
+| init update refs | pauza | koniec ewakuacji (LRB tylko rozwiązuje), zwrot nieużytej rezerwy, `updateWatermark = top` |
+| concurrent update refs | współbieżnie | poprawienie (CAS) każdego slotu wskazującego w cset w `[start, updateWatermark)` regionów spoza cset |
+| final update refs | pauza | poprawienie stron brudnych od final mark (patrz niżej), korzenie, weryfikacja starych kopii, zwolnienie cset |
+| concurrent reset | współbieżnie | wyczyszczenie bitmapy marking (i obu bitmap regionów zwolnionych) |
+
+Najważniejsze decyzje i niezmienniki:
+- **Dwie bitmapy.** Complete (ostatni zakończony marking, opisuje `[start, tams)`) i marking (w toku,
+  `[start, markTams)`); zamieniają się rolami w final mark. Wyszukiwanie obiektu współbieżnie z
+  alokacją (`FindObjectConcurrent`) korzysta z complete poniżej `tams` i z listy chunków powyżej.
+  Regiony ewakuacji mają `tams = koniec regionu` (kopie są znakowane w complete atomowo), więc
+  wyszukiwanie działa także w trakcie ewakuacji.
+- **Incremental update na SWW (§2.1).** Zapis po zeskanowaniu obiektu brudzi stronę; skan strony
+  czyści bajt tabeli, wykonuje pełną barierę pamięci, a potem czyta sloty, więc zapis albo jest
+  widoczny dla skanu, albo ponownie brudzi stronę. Final mark skanuje pozostałe strony i ponownie
+  korzenie. Obiekty zaalokowane w czasie markingu są w final mark znakowane i śledzone (mutator
+  mógł przenieść do nich jedyną referencję do nieoznakowanego obiektu).
+- **Kopie heap→heap a update refs.** Kopie pamięci z referencjami z heapu do heapu (memmove
+  z referencjami, `MemberwiseClone`, `Array.Copy`) nie przechodzą przez LRB, więc mogą wpisać
+  wskaźnik from-space do obiektu zaalokowanego po init update refs (powyżej `updateWatermark`,
+  update refs go nie odwiedza) albo do obiektu już poprawionego. Wszystkie te ścieżki brudzą SWW
+  (`InlinedSetCardsAfterBulkCopyHelper`). SWW zostaje więc włączone od final mark do final update
+  refs, a ta pauza poprawia sloty na brudnych stronach wszystkich regionów. Błąd znaleziony przez
+  `GCShenVerify=1` w trybie `GCShenContinuous`: pierwsza wersja wyłączała SWW po markingu.
+  Weryfikacja wskazała tablicę zaalokowaną tuż za `updateWatermark` z referencją do zwolnionego
+  regionu cset.
+- **Rezerwa ewakuacji.** Final mark rezerwuje `⌈żywe / (R/2)⌉ + 2` wolnych regionów (obiekty mają
+  mniej niż R/2, więc każdy zamknięty region ewakuacji jest wypełniony w ponad połowie, a jeden
+  region zapasu pokrywa kopie z przegranych wyścigów). Cset jest ograniczony do połowy wolnych
+  regionów (druga połowa zostaje dla mutatora), w cyklu zdegenerowanym do całości. Alokacja w
+  regionie ewakuacji to bump pointer z CAS; po wyczerpaniu rezerwy GC bierze wolny region spod
+  locka heapu.
+- **Rezerwa mutatora i kolejność cset.** Mutator nie może zająć ostatnich
+  `min(max(3, 5% regionów), 25% regionów)` wolnych regionów (liczonych wg limitu commitu); bierze je
+  tylko GC. Bez tego mutator w czasie cyklu zapełniał wszystkie regiony, każdy region miał trochę
+  żywych danych i żaden cykl nie miał dokąd kopiować (OOM przy 36 MB żywych w heapie 160 MB).
+  Cset jest wybierany od regionów z najmniejszą ilością żywych danych (najwięcej miejsca na bajt
+  kopii), a w trybie współbieżnym cykl startuje także wtedy, gdy wolnych regionów zostaje mniej niż
+  rezerwa + 25%. Kompaktowanie w miejscu (Full GC) przy jeszcze ciaśniejszym heapie to etap 6.
+- **Degeneracja.** Każda faza współbieżna sprawdza co 256 jednostek pracy, czy ktoś zażądał
+  dokończenia cyklu (`m_degenerateRequested`: porażka alokacji, `GC.Collect` w trybie STW). Wtedy
+  GC zawiesza EE i kończy fazę oraz resztę cyklu w jednej pauzie. Wszystkie fazy są idempotentne
+  (ewakuacja pomija obiekty z forwardingiem, update refs region po regionie, coalescing i reset
+  według flag regionów).
+- **Pacing i żądania.** Budżet alokacji (jak w etapie 3) uruchamia cykl współbieżny bez czekania.
+  Gdy mutator zaalokuje cały budżet w czasie trwającego cyklu, czeka na jego koniec
+  („allocation stall”). `GC.Collect` czeka na pełny cykl, który zaczął się po wywołaniu: domyślnie
+  STW (degeneruje trwający), z `GCShenInducedConcurrent=1` współbieżny. Porażka alokacji najpierw
+  degeneruje trwający cykl, potem żąda pełnego cyklu STW.
+- **Wyładowywanie LoaderAllocatorów.** `IsConcurrentGCInProgress()` zwraca `true` od init mark do
+  końca cyklu. EE (jak przy BGC) opóźnia wtedy zwolnienie LoaderAllocatora o jeden cykl, więc
+  MethodTable martwych obiektów żyją, dopóki coalescing ich nie zastąpi.
+- **Weryfikacja (`GCShenVerify=1`).** Heap na początku i na końcu cyklu (tylko żywe obiekty),
+  domknięcie markingu (dzieci i LoaderAllocator oznakowanego obiektu są oznakowane, korzenie stosu
+  i kolejki finalizacji wskazują obiekty oznakowane), forwarding każdego żywego obiektu cset
+  w init update refs, nietknięte stare kopie (zatruwanie z etapu 4; długość tablicy zostaje,
+  bo z niej przegrany wątek liczy rozmiar kopii).
+
+Nowe knoby: `GCShenConcurrent`, `GCShenStwMark` (marking w jednej pauzie, reszta współbieżnie),
+`GCShenInducedConcurrent`, `GCShenContinuous` (cykl za cyklem, stres), `GCShenPhaseDelayMs`
+(uśpienie przed każdą fazą współbieżną i częste oddawanie procesora, stres), `GCShenTrace`
+(fazy na stderr). Usunięte: `GCShenWindowMs`, `GCShenWindowBudgetDivisor`.
+
+Wyniki:
+- `run-smoke.sh`: **wszystkie 39 trybów zielone** (z checked JIT), wynik identyczny z oficjalnym
+  runtime. Tryby współbieżne z `GCShenVerify=1` (weryfikacja markingu i heapu w każdym cyklu,
+  zatruwanie from-space): `shen-conc-continuous` ~1300 cykli na przebieg, `-fullopts`/`-minopts`/`-osr`
+  1500–2600, `checked-jit-conc-verify`/`-stress` (JitStress=2) ~3800–5200;
+  `shen-conc-degenerate` ~40 cykli zdegenerowanych w losowych fazach; `shen-conc-pressure`
+  (128 MB limitu, ~30 MB żywych wymienianych przez 4 wątki).
+- Na przebieg w trybie `Continuous`: ~360 tys. obiektów ewakuowanych przez mutator (slow path LRB),
+  dziesiątki wyścigów ewakuacji, ~1,8 GB ewakuowanych, ~115 tys. referencji poprawionych
+  na stronach brudnych w final update refs (kopie heap→heap).
+- `dotnet build` (MSBuild + Roslyn, oficjalne SDK 10.0.404, `--no-incremental`, bez serwerów
+  kompilacji) na forku z `GCShenConcurrent=1 GCShenVerify=1 GCShenAggressive=1`: dwa przebiegi bez
+  błędów, zbudowany DLL **bitowo identyczny** z budowanym na oficjalnym runtime, a jego wynik
+  identyczny.
+- Pauzy (bez verify) to skan korzeni i przegląd tablic regionów: typowo poniżej 10 ms w teście
+  smoke, który co chwilę woła `GC.Collect`. Pomiary na benchmarkach i zależność od rozmiaru heapu:
+  etap 6.
+
+Ograniczenia: jeden wątek GC; brak Full GC (kompaktowania w miejscu), więc przy heapie
+ciasnym względem żywych danych (`memory-pressure` z limitem 96 MB) kończy się pamięć tam, gdzie
+klasyczny GC jeszcze kompaktuje; porażka alokacji podczas ewakuacji przez GC (wyczerpana rezerwa
+i brak wolnych regionów) kończy proces `FatalError`.
+
+
+### Następne kroki (etap 6)
+1. Heurystyki startu cyklu (adaptive: tempo alokacji vs czas cyklu), zamiast stałego budżetu.
+2. Full GC (STW mark-compact) jako ostatni fallback zamiast `FatalError` przy braku regionów
+   w ewakuacji; wiele wątków GC.
+3. Zdarzenia ETW/EventPipe dla faz; tryb współbieżny jako domyślny po pomiarach (koszt: bariery
+   wyłączają ReadyToRun).
