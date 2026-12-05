@@ -539,6 +539,14 @@
   // The registers trashed by the CORINFO_HELP_INIT_PINVOKE_FRAME helper.
   #define RBM_INIT_PINVOKE_FRAME_TRASH  RBM_CALLEE_TRASH
 
+  // Load reference barrier helper (CORINFO_HELP_LOAD_REF_BARRIER, vm/amd64/jithelpers_fast.S,
+  // Unix only): takes the reference in RAX (WellKnownArg::LoadRefBarrierObject) and returns
+  // it in RAX, preserves every other integer register but the APX registers r16-r31, trashes
+  // the vector and mask registers.
+  #define REG_LOAD_REF_BARRIER_OBJ     REG_RAX
+  #define RBM_LOAD_REF_BARRIER_TRASH   ((RBM_CALLEE_TRASH & ~RBM_INT_CALLEE_TRASH_INIT) | RBM_RAX)
+  #define RBM_LOAD_REF_BARRIER_GCTRASH ((RBM_INT_CALLEE_TRASH & ~RBM_INT_CALLEE_TRASH_INIT) | RBM_RAX)
+
   #define RBM_VALIDATE_INDIRECT_CALL_TRASH (RBM_INT_CALLEE_TRASH & ~(RBM_R10 | RBM_RCX))
   #define RBM_VALIDATE_INDIRECT_CALL_TRASH_ALL (RBM_INT_CALLEE_TRASH_ALL & ~(RBM_R10 | RBM_RCX))
   #define REG_VALIDATE_INDIRECT_CALL_ADDR REG_RCX

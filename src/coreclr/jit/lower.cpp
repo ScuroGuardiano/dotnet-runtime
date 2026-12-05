@@ -6252,7 +6252,7 @@ GenTree* Lowering::LowerDelegateInvoke(GenTreeCall* call)
         //   ..., newThisAddr, newThis, LRB(newThis), PUTARG(this, LRB), other PUTARGs, call
         //
         GenTree*     placeholder = comp->gtNewZeroConNode(TYP_REF);
-        GenTreeCall* barrier     = comp->gtNewHelperCallNode(CORINFO_HELP_LOAD_REF_BARRIER, TYP_REF, placeholder);
+        GenTreeCall* barrier     = comp->gtNewLoadRefBarrierCall(placeholder);
         comp->fgMorphTree(barrier);
 
         LIR::Range barrierRange = LIR::SeqTree(comp, barrier);

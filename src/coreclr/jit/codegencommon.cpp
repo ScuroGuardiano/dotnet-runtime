@@ -754,6 +754,11 @@ regMaskTP Compiler::compHelperCallKillSet(CorInfoHelpFunc helper)
         case CORINFO_HELP_VALIDATE_INDIRECT_CALL:
             return RBM_VALIDATE_INDIRECT_CALL_TRASH;
 
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+        case CORINFO_HELP_LOAD_REF_BARRIER:
+            return RBM_LOAD_REF_BARRIER_TRASH;
+#endif
+
         default:
             return RBM_CALLEE_TRASH;
     }

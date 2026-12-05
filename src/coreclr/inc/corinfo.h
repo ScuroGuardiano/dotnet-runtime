@@ -1700,6 +1700,14 @@ struct CORINFO_EE_INFO
     CORINFO_RUNTIME_ABI targetAbi;
 
     CORINFO_OS  osType;
+
+    // Load reference barriers (CORJIT_FLAG_GC_LOAD_BARRIERS): the address of the GC state
+    // word and the bits of it that are set while the heap may contain references to
+    // forwarded objects. CORINFO_HELP_LOAD_REF_BARRIER returns its argument unchanged
+    // whenever (*gcLoadBarrierState & gcLoadBarrierStateMask) == 0, so the JIT may skip
+    // the call then. Null when the JIT must always call the helper.
+    const volatile uint32_t* gcLoadBarrierState;
+    uint32_t    gcLoadBarrierStateMask;
 };
 
 enum CorInfoContinuationFlags

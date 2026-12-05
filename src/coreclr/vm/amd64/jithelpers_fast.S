@@ -283,3 +283,58 @@ LEAF_ENTRY JIT_DispatchIndirectCall, _TEXT
         movabs r11, 0xCDCDCDCDCDCDCDCD
         rex64 jmp rax
 LEAF_END JIT_DispatchIndirectCall, _TEXT
+
+// Load reference barrier (CORINFO_HELP_LOAD_REF_BARRIER), see docs/design/features/shenandoah-gc.md.
+//
+// Entry:
+//   RAX - an object reference loaded from memory that may be the GC heap (may be null)
+// Exit:
+//   RAX - the canonical (to-space) copy of the object (unchanged when there is nothing to do)
+//   Every other general purpose register r0-r15 is preserved. The flags, the vector registers,
+//   the mask registers and the APX registers r16-r31 are trashed.
+//
+//   NOTE: Keep in sync with REG_LOAD_REF_BARRIER_OBJ, RBM_LOAD_REF_BARRIER_TRASH and
+//         RBM_LOAD_REF_BARRIER_GCTRASH (jit/targetamd64.h).
+//
+// The JIT usually checks the GC state itself and calls this helper only while the heap may
+// contain references to forwarded objects (CORINFO_EE_INFO::gcLoadBarrierState). The slow
+// path of the GC never triggers a GC and never throws.
+NESTED_ENTRY JIT_LoadReferenceBarrier, _TEXT, NoHandler
+        test    rax, rax
+        jz      LOCAL_LABEL(LoadReferenceBarrier_Done)
+        push_register rcx
+        mov     rcx, [C_VAR(g_gc_lrb_state)]
+        test    dword ptr [rcx], 2              // GC_STATE_HAS_FORWARDED
+        pop_register rcx
+        jz      LOCAL_LABEL(LoadReferenceBarrier_Done)
+
+        push_nonvol_reg rbp
+        mov     rbp, rsp
+        set_cfa_register rbp, 16
+        push    rdi
+        push    rsi
+        push    rdx
+        push    rcx
+        push    r8
+        push    r9
+        push    r10
+        push    r11
+    END_PROLOGUE
+
+        // The stack is 16-byte aligned: return address, rbp and 8 registers.
+        mov     rdi, rax
+        call    [C_VAR(g_gc_lrb_slow)]
+
+        pop     r11
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rcx
+        pop     rdx
+        pop     rsi
+        pop     rdi
+        RESET_FRAME_WITH_RBP
+
+LOCAL_LABEL(LoadReferenceBarrier_Done):
+        ret
+NESTED_END JIT_LoadReferenceBarrier, _TEXT

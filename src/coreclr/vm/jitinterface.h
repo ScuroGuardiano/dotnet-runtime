@@ -270,6 +270,12 @@ extern "C"
 
     void STDCALL JIT_ByRefWriteBarrier();      // JIThelp.asm/JIThelp.s
 
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+    // Load reference barrier (CORINFO_HELP_LOAD_REF_BARRIER) with a custom calling convention,
+    // see amd64/jithelpers_fast.S.
+    Object* JIT_LoadReferenceBarrier(Object* obj);
+#endif
+
 #if defined(TARGET_X86) && !defined(UNIX_X86_ABI)
     void STDCALL JIT_TailCall();                    // JIThelp.asm
 #endif // defined(TARGET_X86) && !defined(UNIX_X86_ABI)

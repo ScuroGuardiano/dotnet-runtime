@@ -115,10 +115,16 @@ run_mode shen-conc-new-objects   "$work/fork" "${ind[@]}" DOTNET_GCShenContinuou
 run_mode shen-conc-threads       "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenConcNewObjectsMB=0 DOTNET_GCShenConcThreads=4 DOTNET_GCShenParallelThreads=4
 run_mode shen-full               "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCShenFull=1
 run_mode shen-full-threads       "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCShenFull=1 DOTNET_GCShenParallelThreads=4
+# The parallel full GC with a slice for each of the 4 workers, whatever the live size.
+run_mode shen-full-slices        "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCShenFull=1 DOTNET_GCShenParallelThreads=4 DOTNET_GCShenFullSliceRegions=0
 run_mode shen-pressure-full      "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCHeapHardLimit=0x4000000
 run_mode shen-conc-pressure-full "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x4000000
 run_mode shen-conc-evac-oom      "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenEvacOOMStress=0x400
 run_mode shen-conc-evac-oom-threads "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenEvacOOMStress=0x400 DOTNET_GCShenConcThreads=4 DOTNET_GCShenParallelThreads=4
+# Stage 7. Without the inline fast path of the barrier (a helper call for every load), and
+# without allocation pacing (allocations stall until the cycle ends instead).
+run_mode shen-conc-no-fast-path  "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitLoadRefBarrierFastPath=0 DOTNET_TieredCompilation=0
+run_mode shen-conc-pressure-no-pacing "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x8000000 DOTNET_GCShenPacing=0
 # The official runtime has no barriers: the concurrent mode must be refused there.
 run_mode shen-official-conc      "$official_root" "${shen_official[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 
@@ -131,6 +137,7 @@ if [[ -n "$checked_jit_dir" ]]; then
     run_mode checked-jit-lrb-splittrees  "$work/fork-checked-jit" "${lrb[@]}" DOTNET_JitStressModeNames="STRESS_SPLIT_TREES_RANDOMLY STRESS_SPLIT_TREES_REMOVE_COMMAS" DOTNET_TieredCompilation=0
     run_mode checked-jit-conc-verify     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TieredCompilation=0
     run_mode checked-jit-conc-stress     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitStress=2 DOTNET_TieredCompilation=0
+    run_mode checked-jit-conc-no-fast-path "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitLoadRefBarrierFastPath=0 DOTNET_TieredCompilation=0
 fi
 
 exit $failed

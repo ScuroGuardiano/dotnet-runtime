@@ -10233,6 +10233,19 @@ void CEEInfo::getEEInfo(CORINFO_EE_INFO *pEEInfoOut)
     pEEInfoOut->targetAbi = CORINFO_CORECLR_ABI;
     pEEInfoOut->osType = getClrVmOs();
 
+    // The JIT checks the GC state inline and calls the load reference barrier helper only
+    // when the heap may contain references to forwarded objects (the helper does the same
+    // check). Only the linux-x64 helper supports it (vm/amd64/jithelpers_fast.S).
+    pEEInfoOut->gcLoadBarrierState = nullptr;
+    pEEInfoOut->gcLoadBarrierStateMask = 0;
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+    if (GCHeapUtilities::UseLoadReferenceBarrier())
+    {
+        pEEInfoOut->gcLoadBarrierState = g_gc_lrb_state;
+        pEEInfoOut->gcLoadBarrierStateMask = GC_STATE_HAS_FORWARDED;
+    }
+#endif
+
     EE_TO_JIT_TRANSITION();
 }
 

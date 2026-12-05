@@ -1784,11 +1784,13 @@ void HelperCallProperties::init()
 
             // Load reference barrier: returns the canonical copy of the same logical object.
             // It never throws and has no observable side effects, so it can be CSEd or removed
-            // if unused. It is still treated as a GC safe point (isNoGC stays false); the
-            // barrier itself never triggers a GC, but this keeps GC reporting conservative.
+            // if unused. It never triggers a GC and the thread cannot be suspended in it (it
+            // runs in cooperative mode without a frame), so it is not a GC safe point: the
+            // registers it preserves keep their GC references across the call.
             case CORINFO_HELP_LOAD_REF_BARRIER:
                 isPure  = true;
                 noThrow = true;
+                isNoGC  = true;
                 break;
 
             // Accessing fields (write)

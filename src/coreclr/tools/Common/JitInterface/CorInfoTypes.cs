@@ -870,6 +870,11 @@ namespace Internal.JitInterface
         public CORINFO_RUNTIME_ABI targetAbi;
 
         public CORINFO_OS osType;
+
+        // Load reference barriers: the address of the GC state word and the bits of it that
+        // are set while the heap may contain references to forwarded objects (see corinfo.h).
+        public IntPtr gcLoadBarrierState;
+        public uint gcLoadBarrierStateMask;
     }
 
     public unsafe struct CORINFO_ASYNC_INFO

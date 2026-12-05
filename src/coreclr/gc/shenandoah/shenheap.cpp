@@ -23,6 +23,7 @@
 #include "gcconfig.h"
 #include "objecthandle.h"
 #include "handletable.h"
+#include <math.h>
 #include "gceventstatus.h"
 #include "softwarewritewatch.h"
 #include "shenheap.h"
@@ -107,6 +108,13 @@ struct Config
     // set, the evacuation runs out of memory after a random number (1..N) of copies.
     uint32_t evacOOMStress;
     size_t newObjectsScanThreshold;  // GCShenConcNewObjectsMB
+    // Concurrent mode: delay the allocations of a thread (at most PacingMaxDelayMs each time
+    // it takes a new chunk) that allocates faster than the running cycle progresses (like the
+    // pacer of OpenJDK's Shenandoah), instead of only stalling it until the cycle ends.
+    bool     pacing;
+    // Full GC: the least live data, in regions, of a slice planned and moved by one pause
+    // worker (each slice leaves the rest of its last destination region unused).
+    uint32_t fullSliceRegions;
 };
 
 static Config g_config;
@@ -136,6 +144,8 @@ struct Stats
     volatile int64_t concurrentNewObjectBytes; // allocated during marking, traced concurrently
     volatile int64_t finalMarkNewObjectBytes;  // ... traced at final mark
     volatile int64_t allocationStalls;   // allocations that waited for the running cycle
+    volatile int64_t pacingDelays;       // allocations delayed by the pacing
+    volatile int64_t pacingDelayUs;      // ... in total
     volatile int64_t budgetTriggers;     // concurrent cycles started: the budget was spent
     volatile int64_t regionTriggers;     // ... the free regions ran low
     volatile int64_t adaptiveTriggers;   // ... predicted to run out during a cycle
@@ -159,7 +169,7 @@ static void PrintStats()
     fprintf(stderr,
         "[shenandoah] cycles: %lld, concurrent: %lld, degenerated: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
         "[shenandoah] full gcs: %lld, evacuation out of memory: %lld, moved by full gcs: %lld KB\n"
-        "[shenandoah] triggers: budget %lld, free regions %lld, adaptive %lld\n"
+        "[shenandoah] triggers: budget %lld, free regions %lld, adaptive %lld, pacing delays: %lld (%lld ms)\n"
         "[shenandoah] objects allocated during marking: %lld KB traced concurrently, %lld KB at final mark\n"
         "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, allocation stalls: %lld\n"
         "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots: %lld\n"
@@ -169,6 +179,7 @@ static void PrintStats()
         (long long)(g_stats.evacuatedBytes / 1024), (long long)g_stats.freedRegions,
         (long long)g_stats.fullGCs, (long long)g_stats.evacuationOOMs, (long long)(g_stats.compactedBytes / 1024),
         (long long)g_stats.budgetTriggers, (long long)g_stats.regionTriggers, (long long)g_stats.adaptiveTriggers,
+        (long long)g_stats.pacingDelays, (long long)(g_stats.pacingDelayUs / 1000),
         (long long)(g_stats.concurrentNewObjectBytes / 1024), (long long)(g_stats.finalMarkNewObjectBytes / 1024),
         (long long)g_stats.mutatorEvacuations, (long long)g_stats.evacuationRaces,
         (long long)g_stats.precleanedPages, (long long)g_stats.finalMarkPages,
@@ -202,6 +213,8 @@ static void LoadConfig()
     g_config.parallelThreads = (uint32_t)min(max((int64_t)0, GetConfig("GCShenParallelThreads", 0)), (int64_t)64);
     g_config.concThreads = (uint32_t)min(max((int64_t)0, GetConfig("GCShenConcThreads", 0)), (int64_t)64);
     g_config.evacOOMStress = (uint32_t)min(max((int64_t)0, GetConfig("GCShenEvacOOMStress", 0)), (int64_t)0x7fffffff);
+    g_config.pacing = GetConfig("GCShenPacing", 1) != 0;
+    g_config.fullSliceRegions = (uint32_t)min(max((int64_t)0, GetConfig("GCShenFullSliceRegions", 8)), (int64_t)1 << 20);
     // Megabytes allocated during concurrent marking above which the new objects are marked
     // concurrently (0: always, -1: never).
     int64_t newObjectsMB = GetConfig("GCShenConcNewObjectsMB", 8);
@@ -224,6 +237,7 @@ const size_t  HumongousThreshold = RegionSize / 2;
 const uint32_t MaxChunksPerRegion = 2048;
 const int     MaxNewObjectsRounds = 4;           // see ConcurrentMarkNewObjects
 const size_t  StallBudgetFactor = 4;             // see CheckBudget
+const uint32_t PacingMaxDelayMs = 10;            // see Pace
 const size_t  CardByteShift = 11;
 const size_t  CardBundleByteShift = 21;
 
@@ -1074,6 +1088,8 @@ private:
     bool UseControlThread();
     bool EnsureControlThread();
     void CheckBudget();
+    void StartPacing(bool start);
+    void Pace();
     bool AdaptiveTrigger();
     void RecordCycleStart();
     void RecordCycleEnd(bool measured);
@@ -1111,6 +1127,9 @@ private:
     void FullCollect(bool standalone);
     void ResolveForwardedRoots();
     void PlanCompaction();
+    void PlanCompactSlice(uint32_t begin, uint32_t end);
+    void MoveCompactSlice(uint32_t begin, uint32_t end);
+    template <typename TFn> void ParallelForCompactSlices(TFn fn);
     void UpdateReferencesForCompaction();
     void MoveObjects();
     void FinishCompaction();
@@ -1188,6 +1207,16 @@ private:
     size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
     uint32_t* m_csetCandidates = nullptr;
     uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
+    // Full GC: the compactible regions in contiguous index ranges [begin, end) of about the
+    // same live size, planned and moved by the pause workers independently.
+    struct CompactSlice
+    {
+        uint32_t begin;
+        uint32_t end;
+    };
+    static const uint32_t MaxCompactSlices = 64;
+    CompactSlice m_compactSlices[MaxCompactSlices];
+    uint32_t m_compactSliceCount = 0;
     volatile size_t m_allocatedSinceCycle = 0;   // since the last init mark
     uint64_t m_totalAllocatedBytes = 0;
 
@@ -1258,6 +1287,12 @@ private:
     volatile size_t m_allocatedAtCycleEnd = 0;   // m_allocatedSinceCycle then
     volatile size_t m_expectedCycleAllocation = 0; // bytes allocated during an average cycle
     volatile uint64_t m_avgCycleMicros = 0;
+    volatile uint64_t m_lastCycleMicros = 0;
+    // Pacing of the running concurrent cycle (see Pace): when it started, how long it is
+    // expected to take, and how many bytes the mutator may allocate until it ends.
+    volatile int64_t m_paceStartTicks = 0;
+    volatile uint64_t m_paceMicros = 0;
+    volatile size_t m_paceAvailable = 0;
     size_t m_liveAfterLastGC = 0;
     size_t m_markedBytes = 0;
     volatile size_t m_gcCount = 0;
@@ -2164,7 +2199,9 @@ bool Heap::IsHeapPointer(void* object, bool small_heap_only)
 {
     if (!InHeap(object))
     {
-        return false;
+        // Like the stock GC, which finds frozen (read-only) segments as well: the VM's
+        // object validation (checked builds) expects frozen objects to be heap pointers.
+        return IsInFrozenSegment((Object*)object);
     }
     Region* r = RegionOf(object);
     if (r->kind == RegionKind::Free)
@@ -2380,6 +2417,10 @@ void Heap::CheckBudget()
         }
         return;
     }
+    // Read before m_cycleActive (the control thread clears it before it counts the cycle as
+    // completed): a stall below waits for the end of the cycle found active, not for the
+    // end of a next one that nobody may request (pacing can wait in between).
+    uint64_t completed = VolatileLoad(&m_cyclesCompleted);
     // A concurrent cycle also starts when the free regions run low: it has to finish (and
     // free its cset) before the mutator reaches the reserve.
     bool lowOnRegions = FreeRegionCount() <= m_triggerFreeRegions;
@@ -2411,6 +2452,10 @@ void Heap::CheckBudget()
         }
         return;
     }
+    if (g_config.pacing && !VolatileLoad(&m_cycleStw))
+    {
+        Pace();
+    }
     // The mutator allocated several budgets since the running cycle started (the collector
     // does not keep up: bound the growth of the heap), or is about to reach the evacuation
     // reserve: wait for the cycle to end (the cycle itself never waits for the mutator to
@@ -2422,8 +2467,92 @@ void Heap::CheckBudget()
         return;
     }
     Interlocked::Increment(&g_stats.allocationStalls);
-    uint64_t completed = VolatileLoad(&m_cyclesCompleted);
+    if (g_config.trace)
+    {
+        fprintf(stderr, "[shenandoah] cycle %zu: allocation stall (%zu MB allocated, budget %zu MB, %zu free regions)\n",
+            (size_t)m_gcCount + 1, (size_t)(VolatileLoad(&m_allocatedSinceCycle) >> 20), m_budget >> 20, FreeRegionCount());
+    }
     WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
+}
+
+// A pause of a concurrent cycle (init mark, final mark): the bytes the mutator may allocate
+// until the cycle ends without a stall (see CheckBudget): StallBudgetFactor budgets, or what
+// it allocated since init mark plus the free regions above the stall threshold if fewer
+// (final mark frees the regions found dead, which adds to them). At init mark also the start
+// of the cycle and its expected duration: the average or the last one, whichever is longer
+// (the cycles get longer while the heap grows), plus 25%.
+void Heap::StartPacing(bool start)
+{
+    if (start)
+    {
+        VolatileSet(&m_paceStartTicks, GCToOSInterface::QueryPerformanceCounter());
+        uint64_t expected = max(VolatileLoad(&m_avgCycleMicros), VolatileLoad(&m_lastCycleMicros));
+        VolatileSet(&m_paceMicros, expected + expected / 4);
+    }
+    size_t free = FreeRegionCount();
+    size_t regions = (free > m_stallFreeRegions) ? free - m_stallFreeRegions : 0;
+    size_t available = VolatileLoad(&m_allocatedSinceCycle) + regions * RegionSize;
+    VolatileSet(&m_paceAvailable, min(available, StallBudgetFactor * m_budget));
+    if (g_config.trace)
+    {
+        fprintf(stderr, "[shenandoah] cycle %zu: pacing %zu MB over %llu ms (%zu MB allocated)\n",
+            (size_t)m_gcCount + 1, (size_t)(VolatileLoad(&m_paceAvailable) >> 20),
+            (unsigned long long)(VolatileLoad(&m_paceMicros) / 1000), (size_t)(VolatileLoad(&m_allocatedSinceCycle) >> 20));
+    }
+}
+
+// The mutator, when it takes a new chunk during a concurrent cycle: it may allocate 10% of
+// the bytes available for the cycle at once, 90% in proportion to the expected progress of
+// the cycle (the time since it started over its expected duration T) and the rest after
+// that, ever more slowly (the cycle takes longer than expected: it is unknown how long):
+//
+//     allowed(t) = 0.1 + 0.8 t/T                  for t <= T
+//                  1 - 0.1 exp(-2 (t - T) / T)     for t > T
+//
+// A thread ahead of that waits for the cycle to catch up (in preemptive mode, at most
+// PacingMaxDelayMs, less if the cycle ends meanwhile), then allocates anyway: the stall in
+// CheckBudget bounds the heap when the collector really falls behind.
+void Heap::Pace()
+{
+    uint64_t duration = VolatileLoad(&m_paceMicros);
+    size_t available = VolatileLoad(&m_paceAvailable);
+    if ((duration == 0) || (available == 0))
+    {
+        // No concurrent cycle measured yet.
+        return;
+    }
+    double used = (double)VolatileLoad(&m_allocatedSinceCycle) / (double)available;
+    // The time at which allowed(t) reaches used.
+    double dueMicros;
+    if (used <= 0.9)
+    {
+        dueMicros = (used - 0.1) / 0.8 * (double)duration;
+    }
+    else if (used < 1.0)
+    {
+        dueMicros = (double)duration * (1.0 + 0.5 * log(0.1 / (1.0 - used)));
+    }
+    else
+    {
+        dueMicros = 1e18;
+    }
+    int64_t now = GCToOSInterface::QueryPerformanceCounter();
+    double elapsedMicros = (double)(now - VolatileLoad(&m_paceStartTicks)) * 1000000.0 / (double)m_qpf;
+    double delayMicros = dueMicros - elapsedMicros;
+    if (delayMicros < 1000.0)
+    {
+        return;
+    }
+    uint32_t delayMs = (uint32_t)min(delayMicros / 1000.0, (double)PacingMaxDelayMs);
+    Interlocked::Increment(&g_stats.pacingDelays);
+    bool toggled = GCToEEInterface::EnablePreemptiveGC();
+    m_cycleDoneEvent.Wait(delayMs, FALSE);
+    if (toggled)
+    {
+        GCToEEInterface::DisablePreemptiveGC();
+    }
+    int64_t waited = GCToOSInterface::QueryPerformanceCounter() - now;
+    Interlocked::ExchangeAdd64(&g_stats.pacingDelayUs, (int64_t)((double)waited * 1000000.0 / (double)m_qpf));
 }
 
 // Concurrent mode, no cycle running: true if the mutator is expected to spend the rest of
@@ -2486,6 +2615,7 @@ void Heap::RecordCycleEnd(bool measured)
         m_avgCycleSeconds = (m_cyclesMeasured == 0) ? seconds : 0.7 * m_avgCycleSeconds + 0.3 * seconds;
         m_cyclesMeasured++;
         VolatileSet(&m_avgCycleMicros, (uint64_t)(m_avgCycleSeconds * 1000000.0));
+        VolatileSet(&m_lastCycleMicros, (uint64_t)(seconds * 1000000.0));
         VolatileSet(&m_expectedCycleAllocation, (size_t)(m_avgAllocRate * m_avgCycleSeconds));
     }
     VolatileSet(&m_allocatedAtCycleEnd, VolatileLoad(&m_allocatedSinceCycle));
@@ -2501,10 +2631,11 @@ void Heap::HandleAllocationFailure(int attempt)
         CollectInline((attempt == 0) ? CollectReason::OutOfMemory : CollectReason::Compact);
         return;
     }
+    // Read before m_cycleActive, as in CheckBudget.
+    uint64_t completed = VolatileLoad(&m_cyclesCompleted);
     if ((attempt == 0) && VolatileLoad(&m_cycleActive))
     {
         // The running cycle frees its cset at its end: finish it in a pause, then retry.
-        uint64_t completed = VolatileLoad(&m_cyclesCompleted);
         VolatileSet(&m_degenerateRequested, true);
         WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
         return;
@@ -2923,6 +3054,7 @@ void Heap::InitMark(bool concurrentMarking)
         // Final mark follows in the same pause.
         return;
     }
+    StartPacing(/* start */ true);
 
     ScanContext sc;
     sc.promotion = TRUE;
@@ -2967,6 +3099,7 @@ void Heap::FinalMark()
     CompleteMarking(/* concurrentMarking */ m_skipNewObjects);
     m_liveAfterLastGC = m_markedBytes;
     FreeDeadRegions();
+    StartPacing(/* start */ false);
 
     // The marking becomes the complete marking: every object below top is described by it.
     uint64_t* finished = g_markingBitmap;
@@ -4336,6 +4469,7 @@ void Heap::PlanCompaction()
 {
     // The compactible regions, and for each region the next compactible one.
     uint32_t next = UINT32_MAX;
+    size_t totalLive = 0;
     for (size_t i = g_regionCount; i-- > 0; )
     {
         Region* r = &g_regions[i];
@@ -4345,13 +4479,78 @@ void Heap::PlanCompaction()
         if (r->compactible)
         {
             next = (uint32_t)i;
+            totalLive += r->liveBytes;
         }
     }
 
+    // The slices. Each one compacts into its own regions, so each leaves the rest of its last
+    // destination region unused: a slice gets at least fullSliceRegions regions of live
+    // objects (0: any amount, for the tests), which keeps that loss small.
+    size_t slices = min((size_t)m_pauseThreads, (size_t)MaxCompactSlices);
+    if (g_config.fullSliceRegions != 0)
+    {
+        slices = min(slices, totalLive / ((size_t)g_config.fullSliceRegions * RegionSize));
+    }
+    slices = max((size_t)1, slices);
+    size_t target = totalLive / slices;
+    uint32_t count = 0;
+    uint32_t begin = 0;
+    size_t live = 0;
+    for (size_t i = 0; (i < g_regionCount) && (count + 1 < slices); i++)
+    {
+        Region* r = &g_regions[i];
+        if (!r->compactible)
+        {
+            continue;
+        }
+        live += r->liveBytes;
+        if (live >= target)
+        {
+            m_compactSlices[count++] = { begin, (uint32_t)(i + 1) };
+            begin = (uint32_t)(i + 1);
+            live = 0;
+        }
+    }
+    m_compactSlices[count++] = { begin, (uint32_t)g_regionCount };
+    m_compactSliceCount = count;
+    if (g_config.trace)
+    {
+        fprintf(stderr, "[shenandoah] full gc: %u slices, %zu MB live\n", count, totalLive >> 20);
+    }
+
+    ParallelForCompactSlices([&](uint32_t b, uint32_t e) { PlanCompactSlice(b, e); });
+}
+
+template <typename TFn>
+void Heap::ParallelForCompactSlices(TFn fn)
+{
+    volatile int32_t next = 0;
+    auto body = [&](uint32_t)
+    {
+        while (true)
+        {
+            int32_t s = Interlocked::Increment(&next) - 1;
+            if (s >= (int32_t)m_compactSliceCount)
+            {
+                return;
+            }
+            fn(m_compactSlices[s].begin, m_compactSlices[s].end);
+        }
+    };
+    m_workers.Run(m_pauseThreads, body);
+}
+
+// The plan of the slice [begin, end): the new address of the first live object of each block
+// (in the complete bitmap's word of the block), and the new top of each region (compactTop).
+// The slices are disjoint: an object goes to its own region or an earlier compactible region
+// of its slice (the destination never passes the region being planned), and a block is in
+// one region.
+void Heap::PlanCompactSlice(uint32_t begin, uint32_t end)
+{
     Region* dest = nullptr;
     uint8_t* cursor = nullptr;   // where the next object (its header) goes
     size_t lastBlock = SIZE_MAX;
-    for (size_t i = 0; i < g_regionCount; i++)
+    for (size_t i = begin; i < end; i++)
     {
         Region* r = &g_regions[i];
         if (!r->compactible)
@@ -4368,10 +4567,14 @@ void Heap::PlanCompaction()
             size_t size = ObjectSize(o);
             if (cursor + size > RegionEnd(dest))
             {
-                // The rest of the region stays unused (objects are smaller than a region,
-                // and the destination never passes the region being planned).
+                // The rest of the region stays unused (objects are smaller than a region).
                 dest->compactTop = cursor;
-                dest = &g_regions[m_nextCompactible[dest - g_regions]];
+                uint32_t n = m_nextCompactible[dest - g_regions];
+                if (n > i)
+                {
+                    FatalError("Shenandoah GC: full GC planned past the region being planned");
+                }
+                dest = &g_regions[n];
                 cursor = dest->start;
             }
             size_t block = (size_t)(o - g_heapStart) >> BlockShift;
@@ -4497,8 +4700,14 @@ void Heap::UpdateReferencesForCompaction()
 
 void Heap::MoveObjects()
 {
-    // The complete bitmap of the compacted regions now gets the marks at the new addresses.
-    for (size_t i = 0; i < g_regionCount; i++)
+    ParallelForCompactSlices([&](uint32_t b, uint32_t e) { MoveCompactSlice(b, e); });
+}
+
+void Heap::MoveCompactSlice(uint32_t begin, uint32_t end)
+{
+    // The complete bitmap of the compacted regions now gets the marks at the new addresses
+    // (the plan in it was read by the reference updating, which is over).
+    for (size_t i = begin; i < end; i++)
     {
         if (g_regions[i].compactible)
         {
@@ -4508,7 +4717,8 @@ void Heap::MoveObjects()
 
     Region* dest = nullptr;
     uint8_t* cursor = nullptr;
-    for (size_t i = 0; i < g_regionCount; i++)
+    int64_t moved = 0;
+    for (size_t i = begin; i < end; i++)
     {
         Region* r = &g_regions[i];
         if (!r->compactible)
@@ -4520,9 +4730,9 @@ void Heap::MoveObjects()
             dest = r;
             cursor = r->start;
         }
-        // The same walk as PlanCompaction. The source of an object is never overwritten
+        // The same walk as PlanCompactSlice. The source of an object is never overwritten
         // before it moves: everything moved before it ends at or before its new address,
-        // which is at or before its old one.
+        // which is at or before its old one. Other slices only touch their own regions.
         ForEachMarkedObject(g_markingBitmap, r, [&](uint8_t* o)
         {
             size_t size = ObjectSize(o);
@@ -4540,7 +4750,7 @@ void Heap::MoveObjects()
             {
                 // The header too (hash code, sync block index).
                 memmove(cursor, header, size);
-                g_stats.compactedBytes += size;
+                moved += (int64_t)size;
             }
             AtomicSetMark(g_completeBitmap, cursor + ObjHeaderSize);
             cursor += size;
@@ -4550,6 +4760,7 @@ void Heap::MoveObjects()
     {
         FatalError("Shenandoah GC: full GC moved objects differently than planned");
     }
+    Interlocked::ExchangeAdd64(&g_stats.compactedBytes, moved);
 }
 
 void Heap::FinishCompaction()

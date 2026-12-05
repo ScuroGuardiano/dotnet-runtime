@@ -680,6 +680,8 @@ const char* getWellKnownArgName(WellKnownArg arg)
             return "RuntimeMethodHandle";
         case WellKnownArg::AsyncSuspendedIndicator:
             return "AsyncSuspendedIndicator";
+        case WellKnownArg::LoadRefBarrierObject:
+            return "LoadRefBarrierObject";
     }
 
     return "N/A";

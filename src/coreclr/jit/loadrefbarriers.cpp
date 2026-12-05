@@ -82,7 +82,26 @@ static bool lrbNeedsBarrier(Compiler* comp, GenTree* node)
 {
     if (node->OperIs(GT_IND))
     {
-        return node->TypeIs(TYP_REF) && !lrbIsLocalAddress(node->AsIndir()->Addr());
+        if (!node->TypeIs(TYP_REF) || lrbIsLocalAddress(node->AsIndir()->Addr()))
+        {
+            return false;
+        }
+
+        // A reference that is only compared with null needs no barrier: a stale copy of an
+        // object is null exactly when the canonical one is, and the value is used for nothing
+        // else (reporting it to the GC is harmless).
+        GenTree* const user = node->gtGetParent(nullptr);
+        if ((user != nullptr) && user->OperIs(GT_EQ, GT_NE))
+        {
+            GenTree* const other = (user->gtGetOp1() == node) ? user->gtGetOp2() : user->gtGetOp1();
+            if (other->IsIntegralConst(0))
+            {
+                JITDUMP("No load reference barrier for [%06u]: only compared with null\n", Compiler::dspTreeID(node));
+                return false;
+            }
+        }
+
+        return true;
     }
 
     if (node->OperIs(GT_BLK))
@@ -117,6 +136,24 @@ static bool lrbNeedsBarrier(Compiler* comp, GenTree* node)
 }
 
 //------------------------------------------------------------------------
+// gtNewLoadRefBarrierCall: Create a call to the load reference barrier helper.
+//
+// Arguments:
+//    obj - the object reference (TYP_REF)
+//
+// Return Value:
+//    The (unmorphed) call. Its argument is passed in the register of the result
+//    where the helper has a custom calling convention (see REG_LOAD_REF_BARRIER_OBJ).
+//
+GenTreeCall* Compiler::gtNewLoadRefBarrierCall(GenTree* obj)
+{
+    assert(obj->TypeIs(TYP_REF));
+    GenTreeCall* call = gtNewHelperCallNode(CORINFO_HELP_LOAD_REF_BARRIER, TYP_REF);
+    call->gtArgs.PushFront(this, NewCallArg::Primitive(obj).WellKnown(WellKnownArg::LoadRefBarrierObject));
+    return call;
+}
+
+//------------------------------------------------------------------------
 // fgInsertLoadReferenceBarrierBefore: Insert "lclNum = LOAD_REF_BARRIER(lclNum)" before a statement.
 //
 // Arguments:
@@ -126,7 +163,7 @@ static bool lrbNeedsBarrier(Compiler* comp, GenTree* node)
 //
 void Compiler::fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum)
 {
-    GenTreeCall* call = gtNewHelperCallNode(CORINFO_HELP_LOAD_REF_BARRIER, TYP_REF, gtNewLclvNode(lclNum, TYP_REF));
+    GenTreeCall* call = gtNewLoadRefBarrierCall(gtNewLclvNode(lclNum, TYP_REF));
     fgMorphArgs(call);
 
     Statement* barrierStmt = fgNewStmtFromTree(gtNewTempStore(lclNum, call), stmt->GetDebugInfo());

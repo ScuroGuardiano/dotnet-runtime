@@ -65,6 +65,9 @@ needs no barriers. Knobs (hexadecimal, like every GC setting):
 | `DOTNET_GCShenEvacOOMStress=N` | make the evacuation of every cycle run out of memory after 1 to N copies (pseudo-random; stress for the out-of-memory protocol and the full GC that ends such a cycle) |
 | `DOTNET_GCShenParallelThreads=N` | GC threads in the pauses (default: the number of CPUs, at most 8) |
 | `DOTNET_GCShenConcThreads=N` | GC threads in the concurrent phases (default: a quarter of the pause threads, at least 1) |
+| `DOTNET_GCShenPacing=0` | concurrent mode: no allocation pacing. By default a thread that takes a new allocation chunk while a cycle runs waits (at most 10 ms each time) when the heap allocated since the cycle started is ahead of the cycle's expected progress, so the free regions last until the cycle ends instead of the threads stalling until it does |
+| `DOTNET_GCShenFullSliceRegions=N` | full GC: plan and move the objects in slices of contiguous regions, one per pause thread, each with at least N regions (4 MB) of live objects (default 8; `0`: a slice per pause thread whatever the live size, for the tests) |
+| `DOTNET_JitLoadRefBarrierFastPath=0` | JIT (linux-x64): call the load reference barrier helper for every reference load instead of testing the GC state inline first |
 | `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at final update refs (legal in fully interruptible code, informational) |
 
 The `shen-conc*` modes run the concurrent cycles with `GCShenVerify=1`: from-space copies are
@@ -86,3 +89,12 @@ worker operations: `dotnet GcBench.dll [live MB = 256] [seconds = 20] [worker th
 With `events` an in-process `EventListener` also counts the GC events of the runtime
 (`GCStart_V2`, `GCEnd_V1`, `GCHeapStats_V2`, `GCTriggered`). It exits with 100 when every check
 passed.
+
+### ReadBench
+
+`ReadBench` (`dotnet build -c Release src/tests/shenandoah/ReadBench -o /tmp/readbench`) measures
+the cost of the load reference barrier in read-heavy loops (array of references, `List<T>`, a binary
+tree, `Dictionary<TKey, TValue>`) outside of GC cycles: `dotnet ReadBench.dll [seconds per test = 3]
+[nodes = 4096]`, in ns per operation. Compare the fork in the default (concurrent) mode with
+`DOTNET_GCShenConcurrent=0`, where the GC needs no barriers and the JIT emits none, and with
+`DOTNET_JitLoadRefBarrierFastPath=0`. It exits with 100 when every check passed.

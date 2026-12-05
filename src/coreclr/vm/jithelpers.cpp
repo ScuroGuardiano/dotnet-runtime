@@ -1265,6 +1265,12 @@ HCIMPLEND_RAW
 // See docs/design/features/shenandoah-gc.md. The JIT only emits calls to this helper
 // when CORJIT_FLAG_GC_LOAD_BARRIERS is set, i.e. when the GC requires the barrier.
 // It never triggers a GC and never throws.
+// On linux-x64 (the only platform that supports load reference barriers so far) the
+// helper is written in assembly (amd64/jithelpers_fast.S): it preserves almost every
+// register, so the JIT can call it with a narrow kill set.
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+static_assert(GC_STATE_HAS_FORWARDED == 2, "Keep JIT_LoadReferenceBarrier in amd64/jithelpers_fast.S in sync");
+#else
 HCIMPL1_RAW(Object*, JIT_LoadReferenceBarrier, Object* obj)
 {
     FCALL_CONTRACT;
@@ -1272,6 +1278,7 @@ HCIMPL1_RAW(Object*, JIT_LoadReferenceBarrier, Object* obj)
     return GCHeapUtilities::LoadReferenceBarrier(obj);
 }
 HCIMPLEND_RAW
+#endif
 
 static int loopChoice = 0;
 

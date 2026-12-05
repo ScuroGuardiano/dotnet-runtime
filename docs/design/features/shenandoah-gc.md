@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–5 ukończone** (bariery L1–L6, L8, L10, L11; `libclrgcshen.so` z regionami i ewakuacją; z `GCShenConcurrent=1` współbieżny marking, współbieżna ewakuacja i współbieżny update-refs, zweryfikowane zatruwaniem i weryfikacją markingu; domyślnie cykl STW), następny jest etap 6 (heurystyki, Full GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–7 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -57,7 +57,8 @@ z referencjami, VM) — dokładnie na nim opiera się dzisiejszy background GC. 
 muszą być widoczne dla incremental-update. Koszt: final-mark musi doskanować brudne strony —
 łagodzone współbieżnym preclean (jak `revisit_written_pages` w BGC).
 
-SATB zostaje jako opcjonalny etap 7 (wymaga zmian w CoreLib i JIT).
+SATB był opcjonalną częścią etapu 7 i został odłożony (wymaga zmian w CoreLib i JIT; patrz
+„Następne kroki").
 
 ### 2.2 Load Reference Barrier (LRB)
 
@@ -69,7 +70,7 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 
 | # | Źródło | Gdzie obsłużone |
 |---|---|---|
-| L1 | `GT_IND<ref>` (pola, elementy tablic, statyki, `Unsafe.As`, `GCHandle.InternalGet`) | JIT, faza `fgInsertLoadReferenceBarriers` (po morph/opt, przed GC polls) |
+| L1 | `GT_IND<ref>` (pola, elementy tablic, statyki, `Unsafe.As`, `GCHandle.InternalGet`) | JIT, faza `fgInsertLoadReferenceBarriers` (po morph/opt, przed GC polls); bez bariery, gdy wartość jest tylko porównywana z `null` (etap 7) |
 | L2 | kopie struktur z GC refami z heapu do lokali/argumentów/returnów (`GT_BLK`) | JIT, ta sama faza: kopia do temp + LRB każdego slotu GC |
 | L3 | `_target` delegata ładowany w `Lowering::LowerDelegateInvoke` | JIT, lowering: wywołanie LRB wstawione przed `PUTARG_*` |
 | L4 | `Interlocked.CompareExchange/Exchange` na `object` | JIT nie intrinsyfikuje (zawsze FCALL), VM: bariera CAS (§2.3) |
@@ -94,6 +95,21 @@ intensywnych zapisach zamieniało tę pauzę w skan prawie całego heapu.)
 Byrefy (interior pointers): nie mogą leżeć w heapie, więc pochodzą z (a) korzeni — poprawianych
 w pauzach — albo (b) obiektów już po LRB (to-space). Wymagany: wyszukiwacz początku obiektu
 dla interior pointerów w regionach cset (pauzy) — patrz §3.4.
+
+**Fast path (etap 7, linux-x64).** JIT sprawdza stan GC sam i woła helper tylko wtedy, gdy heap
+może zawierać referencje do obiektów przeniesionych:
+
+```
+test byte ptr [rip+state], 2   ; CORINFO_EE_INFO::gcLoadBarrierState / gcLoadBarrierStateMask
+je   DONE
+call CORINFO_HELP_LOAD_REF_BARRIER   ; referencja w RAX na wejściu i na wyjściu
+DONE:
+```
+
+Helper (`JIT_LoadReferenceBarrier`, asm) zachowuje wszystkie rejestry ogólne poza RAX, więc
+dla alokatora rejestrów jest wywołaniem `NoGC` z wąskim kill setem (RAX + rejestry wektorowe,
+maskowe i APX). Gdy słowo stanu jest poza zasięgiem 32-bitowego przesunięcia od kodu, JIT woła
+helper bezwarunkowo (helper sprawdza stan sam).
 
 ### 2.3 Bariera CAS
 
@@ -156,7 +172,7 @@ Handle table: reuse `gchandletable.cpp` z istniejącego GC (kompilowane do nasze
 | 4 | Audyt C++ VM (L6) + tryb weryfikacyjny: „poison from-space" (MT from-space → trujące MT, każde użycie bez LRB = natychmiastowy crash) | stress z ewakuacją w każdym cyklu |
 | 5 | Współbieżny marking (write-watch), współbieżna ewakuacja, update-refs | pauzy niezależne od heapu na benchmarkach |
 | 6 | Heurystyki (adaptive/static/aggressive/compact), pacing, degenerated/full fallback, wiele wątków GC, ETW/EventPipe, tryb współbieżny domyślny | pomiary GcBench vs klasyczny GC |
-| 7 | Optymalizacje: inline fast-path LRB w JIT, specjalna konwencja wywołania helpera, eliminacja redundantnych LRB, opcjonalnie SATB | |
+| 7 | Optymalizacje: inline fast-path LRB w JIT, specjalna konwencja wywołania helpera, eliminacja redundantnych LRB, pacing alokacji, równoległy full GC (SATB odłożone) | koszt LRB poza cyklem bliski zeru (ReadBench), brak stalli przy 1 GB żywych danych (GcBench) |
 
 ## 5. Jak budować i testować (etap 1)
 
@@ -600,10 +616,126 @@ Ograniczenia:
   ani handle'i.
 
 
-### Następne kroki (etap 7)
-1. Pacing alokacji proporcjonalny do postępu cyklu (zamiast stalli do końca cyklu); równoległy
-   full GC.
-2. Optymalizacje barier: inline fast-path LRB w JIT, specjalna konwencja wywołania helpera,
-   eliminacja redundantnych LRB.
-3. Krótszy final mark przy dużym tempie alokacji (np. SATB albo zapisywanie nowych wartości
-   zamiast brudzenia stron).
+### Etap 7 — ukończony (szybkie bariery, pacing, równoległy full GC; SATB odłożone)
+
+**Inline fast path LRB (linux-x64, §2.2).**
+- `CORINFO_EE_INFO` dostał `gcLoadBarrierState` i `gcLoadBarrierStateMask` (nowy GUID JIT-EE,
+  SuperPMI zapisuje i odtwarza oba pola; `CorInfoTypes.cs` też). VM wypełnia je adresem słowa
+  stanu GC (`g_gc_lrb_state`) i bitem `GC_STATE_HAS_FORWARDED` tylko wtedy, gdy GC zażądał LRB.
+  Ten bit zmienia się wyłącznie w pauzach, więc test bez bariery pamięci wystarcza.
+- Argument helpera ma własną konwencję (`WellKnownArg::LoadRefBarrierObject` → RAX, czyli ten
+  sam rejestr co wynik). Wcześniejsza konwencja (argument w RDI) wymuszała `mov rax, rdi` i
+  rozlewanie zmiennych indukcyjnych wokół wywołania w pętlach.
+- `CORINFO_HELP_LOAD_REF_BARRIER` jest `isNoGC`; kill set: `RBM_LOAD_REF_BARRIER_TRASH`
+  (RAX + rejestry wektorowe, maskowe i APX), także w `emitGetGCRegsKilledByNoGCCall`.
+- Asm stub `JIT_LoadReferenceBarrier` (`jithelpers_fast.S`) sprawdza `null` i stan, a slow
+  path GC woła z ramką RBP i zachowanymi rejestrami argumentów/scratch. Poza linux-x64 zostaje
+  dotychczasowy helper C++.
+- Codegen (`genLoadRefBarrierFastPath`): `test byte ptr [rip+state], 2` / `je DONE` / `call`.
+  Etykieta za wywołaniem powstaje przez `genDefineTempLabel` z RAX oznaczonym jako referencja
+  GC (wcześniej wstawienie etykiety w środek grupy instrukcji kończącej blok dawało assert
+  checked JIT `emitAddLabel`). Brak fast path dla wywołań pośrednich, fast tail call i komórki
+  pośredniej oraz gdy słowo stanu jest poza zasięgiem RIP-relative.
+- `DOTNET_JitLoadRefBarrierFastPath=0` wyłącza test (każdy load woła helper).
+
+**Eliminacja zbędnych LRB.** `GT_IND<ref>`, którego jedynym użyciem jest porównanie `==`/`!=`
+z `null`, nie dostaje bariery: kopia from-space jest `null` dokładnie wtedy, gdy oryginał.
+
+**Pacing alokacji** (`GCShenPacing`, domyślnie włączony; jak `ShenandoahPacer` w OpenJDK, ale
+oparty na czasie):
+- W init mark i final mark GC wylicza, ile mutator może zaalokować do końca cyklu bez stalla:
+  min(zaalokowane od startu cyklu + (wolne regiony − próg stalla) × 4 MB, 4 budżety).
+- Oczekiwany czas cyklu T = max(średni, ostatni) × 1,25. Dozwolony ułamek w chwili t:
+  0,1 + 0,8·t/T do T, potem 1 − 0,1·e^(−2(t−T)/T).
+- Wątek, który bierze nowy chunk alokacji, a wyprzedza tę krzywą, czeka (w trybie
+  preemptive, na zdarzeniu końca cyklu) do momentu, w którym krzywa go dogoni, najwyżej
+  10 ms naraz. Stall do końca cyklu zostaje ostatecznością (4 budżety albo próg wolnych
+  regionów).
+- Statystyki: liczba i łączny czas opóźnień w linii `triggers`.
+
+**Równoległy full GC.**
+- Regiony kompaktowane są dzielone na ciągłe zakresy indeksów („slice'y”) o podobnej sumie
+  `liveBytes`, po jednym na wątek pauzy. Wątki biorą slice'y atomowym licznikiem i robią
+  plan, a potem przesunięcie, każdy w swoim slice'ie niezależnie.
+- Poprawność: obiekt trafia do swojego regionu albo do wcześniejszego regionu kompaktowanego
+  tego samego slice'a (cel nigdy nie wyprzedza planowanego regionu; sprawdzane `FatalError`).
+  Blok 512 B leży w jednym regionie, więc zapisy planu do bitmapy complete są rozłączne.
+  Poprawianie referencji (już równoległe) czyta plan dopiero po zakończeniu planowania.
+- Koszt: każdy slice zostawia niezapełnioną resztę swojego ostatniego regionu docelowego.
+  Slice dostaje więc co najmniej `GCShenFullSliceRegions` (domyślnie 8) regionów żywych
+  danych; `0` daje slice na każdy wątek niezależnie od rozmiaru (dla testów).
+
+**Poprawki znalezione przy testach etapu 7:**
+- Wyścig w stallu alokacji, odsłonięty przez pacing: `CheckBudget` czytał licznik
+  zakończonych cykli *po* sprawdzeniu `m_cycleActive` (a pacing może czekać pomiędzy). Gdy
+  cykl skończył się w tym oknie, mutator czekał na następny, o który nikt nie prosił, i kręcił
+  się na ustawionym zdarzeniu (4 wątki LrbSmoke przy 64 MB limitu). Licznik jest teraz czytany
+  przed `m_cycleActive` (wątek kontrolny zeruje flagę przed zwiększeniem licznika); to samo w
+  `HandleAllocationFailure`, gdzie okno było minimalne.
+- `IsHeapPointer` uznaje obiekty segmentów frozen (jak klasyczny GC). Wychodziło to tylko z
+  checked VM, który waliduje każdy `OBJECTREF`, np. pusty string z frozen heap.
+
+**Checked VM.** Zestaw checked `libcoreclr` + release `System.Private.CoreLib` z paczki 10.0.15
+nie startuje (także na klasycznym GC, bez barier): `StaticsHelpers` w CoreLib zna układ
+`MethodTable`, który pod `_DEBUG` jest inny. Checked CoreLib wymaga buildu zarządzanego (feedy
+dnceng niedostępne), więc testy zostają przy checked JIT + release VM.
+
+**Pomiary** (4 vCPU, jak w etapie 6).
+
+`ReadBench` (3 s na test, 4096 węzłów, poza cyklami GC, ns/op):
+
+| test | bez barier (`GCShenConcurrent=0`) | fast path (domyślnie) | helper przy każdym loadzie (`JitLoadRefBarrierFastPath=0`) |
+|---|---|---|---|
+| tablica referencji + pole | 0,56 | 0,83 | 1,74 |
+| lista (pointer chasing) | 6,95 | 7,01 | 7,01 |
+| drzewo binarne | 79,4 | 83,9 | 98,6 |
+| `Dictionary` | 8,13 | 10,29 | 23,08 |
+
+Fast path zostawia z narzutu LRB ~0,3 ns na load w ciasnej pętli i 1–27% na całych testach.
+Bez niego narzut na `Dictionary` to ~2,8×. (Dla porównania: weryfikujące wywołanie slow path
+przy każdym loadzie, `GCForceLoadBarriers=1`, dawało 8 i 79 ns/op na tablicy i `Dictionary`.)
+
+`GcBench` (15 s, 2 wątki robocze; porównanie z tabelą etapu 6):
+
+| Żywe dane | przepustowość (tys. op/s) | suma stopów | max stop | najdłuższa operacja | stalle | opóźnienia pacingu |
+|---|---|---|---|---|---|---|
+| 64 MB | 1708 (etap 6: 1655) | 946 ms | 23 ms | 23 ms | 0 | 0 |
+| 256 MB | 1438 (1363) | 660 ms | 66 ms | 66 ms | 0 | 0 |
+| 1024 MB | 959 (985) | 283 ms | 107 ms | **117 ms** (etap 6: 846 ms) | 0 | 947 (4,2 s łącznie) |
+| 1024 MB, `GCShenPacing=0` | 950 | 332 ms | 69 ms | 1805 ms | 2 | 0 |
+
+Przy 1 GB żywych danych pacing zamienia stalle ~1,8 s na wiele opóźnień ≤ 10 ms, bez straty
+przepustowości. Przy 64 i 256 MB cykle nadążają i pacing nic nie robi.
+
+Full GC w każdym cyklu (`GCShenFull=1 GCShenConcurrent=0`, GcBench 1024 MB, 4 wątki pauz):
+
+| plan i przesuwanie | średnia pauza | max pauza | przepustowość |
+|---|---|---|---|
+| 1 wątek pauz w ogóle | 898 ms | 1476 ms | 386 tys. op/s |
+| 4 wątki, jeden slice (jak w etapie 6) | 829 ms | 1193 ms | 408 tys. op/s |
+| 4 wątki, 4 slice'y (domyślnie) | 694 ms | 979 ms | 464 tys. op/s |
+
+
+Wyniki testów:
+- `run-smoke.sh`: **wszystkie 53 tryby zielone** (z checked JIT), wynik identyczny z oficjalnym
+  runtime. Nowe tryby:
+  - `shen-full-slices` (4 slice'y niezależnie od rozmiaru);
+  - `shen-conc-no-fast-path`, `checked-jit-conc-no-fast-path` (helper przy każdym loadzie);
+  - `shen-conc-pressure-no-pacing`.
+- Poza smoke:
+  - full GC z 4 slice'ami i weryfikacją w każdym cyklu (2–4 slice'y na cykl);
+  - tryb współbieżny z 64 MB limitu i wymuszonymi slice'ami: ~550 full GC na przebieg, 2×;
+  - brak pamięci w ewakuacji z 4 wątkami i slice'ami: 666 full GC na przebieg.
+- Checked JIT: `JitStress=2`, weryfikacja w trybie ciągłym z tieringiem i bez, wymuszone bariery.
+
+
+Ograniczenia:
+- Fast path tylko na linux-x64 (inne architektury wołają helper C++ dla każdego loadu).
+- Final mark nadal rośnie z tempem alokacji (SATB odłożone).
+- Full GC nie kompaktuje regionów humongous, POH ani regionów z pinami.
+
+### Następne kroki
+1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
+   JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
+2. Fast path LRB na arm64 i Windows x64.
+3. Kompaktowanie regionów humongous w full GC; `GCGlobalHeapHistory`/`GCPerHeapHistory`.

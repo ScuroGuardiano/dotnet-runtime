@@ -191,6 +191,8 @@ struct Agnostic_CORINFO_EE_INFO
     DWORD maxUncheckedOffsetForNullObject;
     DWORD targetAbi;
     DWORD osType;
+    DWORDLONG gcLoadBarrierState;
+    DWORD gcLoadBarrierStateMask;
 };
 
 struct Agnostic_CORINFO_ASYNC_INFO

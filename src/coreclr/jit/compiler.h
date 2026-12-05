@@ -6050,6 +6050,7 @@ public:
 
     PhaseStatus fgInsertLoadReferenceBarriers();
     void        fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum);
+    GenTreeCall* gtNewLoadRefBarrierCall(GenTree* obj);
 
     BasicBlock* fgFirstBlockOfHandler(BasicBlock* block);
 

@@ -10612,6 +10612,12 @@ regMaskTP emitter::emitGetGCRegsKilledByNoGCCall(CorInfoHelpFunc helper)
             result = RBM_VALIDATE_INDIRECT_CALL_TRASH;
             break;
 
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+        case CORINFO_HELP_LOAD_REF_BARRIER:
+            result = RBM_LOAD_REF_BARRIER_GCTRASH;
+            break;
+#endif
+
         default:
             result = RBM_CALLEE_TRASH_NOGC;
             break;

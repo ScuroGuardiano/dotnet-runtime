@@ -1184,6 +1184,7 @@ bool CallArg::IsUserArg() const
         case WellKnownArg::ShiftLow:
         case WellKnownArg::ShiftHigh:
         case WellKnownArg::ThisPointer:
+        case WellKnownArg::LoadRefBarrierObject:
             return true;
         default:
             return false;
@@ -1586,6 +1587,12 @@ regNumber CallArgs::GetCustomRegister(Compiler* comp, CorInfoCallConvExtension c
 #ifdef REG_DISPATCH_INDIRECT_CELL_ADDR
         case WellKnownArg::DispatchIndirectCallTarget:
             return REG_DISPATCH_INDIRECT_CALL_ADDR;
+#endif
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+        // The load reference barrier takes the reference in the register it returns it in.
+        case WellKnownArg::LoadRefBarrierObject:
+            return REG_LOAD_REF_BARRIER_OBJ;
 #endif
 
 #ifdef SWIFT_SUPPORT
@@ -13132,6 +13139,8 @@ const char* Compiler::gtGetWellKnownArgNameForArgMsg(WellKnownArg arg)
             return "meth hnd";
         case WellKnownArg::AsyncSuspendedIndicator:
             return "async susp";
+        case WellKnownArg::LoadRefBarrierObject:
+            return "lrb obj";
         default:
             return nullptr;
     }

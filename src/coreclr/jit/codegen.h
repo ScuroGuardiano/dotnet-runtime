@@ -1220,6 +1220,9 @@ protected:
     regNumber   getCallIndirectionCellReg(GenTreeCall* call);
     void        genCall(GenTreeCall* call);
     void        genCallInstruction(GenTreeCall* call X86_ARG(target_ssize_t stackArgBytes));
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    BasicBlock* genLoadRefBarrierFastPath(GenTreeCall* call);
+#endif
     void        genDefinePendingCallLabel(GenTreeCall* call);
     void        genCallPlaceRegArgs(GenTreeCall* call);
     void        genJmpPlaceArgs(GenTree* jmp);

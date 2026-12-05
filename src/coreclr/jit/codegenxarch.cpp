@@ -6190,7 +6190,25 @@ void CodeGen::genCall(GenTreeCall* call)
         instGen(INS_vzeroupper);
     }
 
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    BasicBlock* const loadRefBarrierDone = genLoadRefBarrierFastPath(call);
+#endif
+
     genCallInstruction(call X86_ARG(stackArgBytes));
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    if (loadRefBarrierDone != nullptr)
+    {
+        // Both paths get here with the reference in RAX and every other register as it was
+        // before the call (the helper preserves them, see RBM_LOAD_REF_BARRIER_GCTRASH).
+        // The label records the live GC references: those of the code generator (which
+        // does not track the result of the call yet) and RAX, as after the call.
+        assert((gcInfo.gcRegGCrefSetCur & RBM_INTRET) == RBM_NONE);
+        gcInfo.gcMarkRegPtrVal(REG_INTRET, TYP_REF);
+        genDefineTempLabel(loadRefBarrierDone);
+        gcInfo.gcMarkRegSetNpt(RBM_INTRET);
+    }
+#endif
 
     genDefinePendingCallLabel(call);
 
@@ -6345,6 +6363,72 @@ void CodeGen::genCall(GenTreeCall* call)
 
     genRemoveAlignmentAfterCall(call, stackAdjustBias);
 }
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+//------------------------------------------------------------------------
+// genLoadRefBarrierFastPath: Emit the inline check of a load reference barrier call.
+//
+// The helper returns its argument unchanged while the heap cannot contain references to
+// forwarded objects, i.e. while (*gcLoadBarrierState & gcLoadBarrierStateMask) == 0 (see
+// CORINFO_EE_INFO), so the call is skipped then. The reference is in RAX before and after
+// the call (REG_LOAD_REF_BARRIER_OBJ):
+//
+//     test  byte ptr [rip+gcLoadBarrierState], gcLoadBarrierStateMask
+//     je    DONE
+//     call  CORINFO_HELP_LOAD_REF_BARRIER
+//   DONE:
+//
+// Every register but RAX may be live here, so when the state word is not within reach of
+// a 32-bit displacement the helper is called unconditionally (it checks the state itself).
+//
+// Arguments:
+//    call - the call node
+//
+// Return Value:
+//    The label to define right after the call instruction, or nullptr if the call is
+//    not a load reference barrier that can be skipped.
+//
+BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
+{
+    if (!call->IsHelperCall(compiler, CORINFO_HELP_LOAD_REF_BARRIER) || (JitConfig.JitLoadRefBarrierFastPath() == 0))
+    {
+        return nullptr;
+    }
+
+    const CORINFO_EE_INFO* const eeInfo = compiler->eeGetEEInfo();
+    if ((eeInfo->gcLoadBarrierState == nullptr) || (eeInfo->gcLoadBarrierStateMask == 0))
+    {
+        return nullptr;
+    }
+
+    // Only a direct call.
+    if ((call->gtControlExpr != nullptr) || call->IsFastTailCall() || (getCallIndirectionCellReg(call) != REG_NA))
+    {
+        return nullptr;
+    }
+
+    // The only argument in the register of the result.
+    noway_assert(call->TypeIs(TYP_REF) && (call->gtArgs.CountArgs() == 1));
+    const ABIPassingInformation& abiInfo = call->gtArgs.GetArgByIndex(0)->AbiInfo;
+    noway_assert(abiInfo.HasExactlyOneRegisterSegment() &&
+                 (abiInfo.Segment(0).GetRegister() == REG_LOAD_REF_BARRIER_OBJ) &&
+                 (REG_LOAD_REF_BARRIER_OBJ == REG_INTRET));
+
+    size_t const state = (size_t)eeInfo->gcLoadBarrierState;
+    if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(state))
+    {
+        return nullptr;
+    }
+
+    uint32_t const mask     = eeInfo->gcLoadBarrierStateMask;
+    emitAttr const testSize = (mask <= 0xFF) ? EA_1BYTE : EA_4BYTE;
+    GetEmitter()->emitIns_I_AI(INS_test, EA_SET_FLG(testSize, EA_DSP_RELOC_FLG), (int)mask, (ssize_t)state);
+
+    BasicBlock* const done = genCreateTempLabel();
+    inst_JMP(EJ_je, done);
+    return done;
+}
+#endif // TARGET_AMD64 && UNIX_AMD64_ABI
 
 //------------------------------------------------------------------------
 // genCallInstruction - Generate instructions necessary to transfer control to the call.
