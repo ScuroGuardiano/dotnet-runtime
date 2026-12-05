@@ -65,10 +65,14 @@ run_mode fork-lrb-minopts        "$work/fork" "${lrb[@]}" DOTNET_JITMinOpts=1
 run_mode fork-lrb-server-gc      "$work/fork" "${lrb[@]}" DOTNET_gcServer=1
 run_mode fork-lrb-osr            "$work/fork" "${lrb[@]}" DOTNET_TC_OnStackReplacement_InitialCounter=1 DOTNET_OSR_HitLimit=1
 
-# The Shenandoah-style GC (libclrgcshen.so). Default: every cycle completes in one pause
-# (no barriers required), so it also runs on the official runtime.
-shen=(DOTNET_GCName=libclrgcshen.so)
+# The Shenandoah-style GC (libclrgcshen.so). Concurrent cycles are the default where the
+# runtime negotiates the barriers (the fork); without them (the official runtime) every
+# cycle completes in one pause. The stop-the-world modes below disable the concurrent cycles.
+shen_name=(DOTNET_GCName=libclrgcshen.so)
+shen=("${shen_name[@]}" DOTNET_GCShenConcurrent=0)
 shen_official=(DOTNET_GCPath="$(realpath "$fork_bin/libclrgcshen.so")")
+run_mode shen-default            "$work/fork" "${shen_name[@]}"
+run_mode shen-official-default   "$official_root" "${shen_official[@]}"
 run_mode shen                    "$work/fork" "${shen[@]}"
 run_mode shen-verify-aggressive  "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 run_mode shen-small-budget       "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCgen0size=0x80000
@@ -85,9 +89,9 @@ run_mode shen-official-verify    "$official_root" "${shen_official[@]}" DOTNET_G
 # update refs) instead of silently reading old data. GCShenInducedConcurrent=1 makes
 # GC.Collect wait for a concurrent cycle (the test calls it often); without it GC.Collect
 # finishes the running cycle in a pause (degenerated cycle).
-conc=("${shen[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1)
+conc=("${shen_name[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1)
 ind=("${conc[@]}" DOTNET_GCShenInducedConcurrent=1)
-run_mode shen-conc               "$work/fork" "${shen[@]}" DOTNET_GCShenConcurrent=1
+run_mode shen-conc               "$work/fork" "${shen_name[@]}" DOTNET_GCShenConcurrent=1
 run_mode shen-conc-verify        "$work/fork" "${conc[@]}"
 run_mode shen-conc-induced       "$work/fork" "${ind[@]}"
 run_mode shen-conc-continuous    "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1
@@ -102,6 +106,19 @@ run_mode shen-conc-hard-limit    "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit
 # phase it is; the memory-pressure test makes allocations fail during the cycles.
 run_mode shen-conc-degenerate    "$work/fork" "${conc[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenPhaseDelayMs=1
 run_mode shen-conc-pressure      "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x8000000
+# Stage 6. The objects allocated during marking marked concurrently in every cycle (and in
+# rounds), more GC threads than the defaults, and the full GC (mark-compact): in every
+# cycle, as the fallback of a heap too small for the live data (allocation failures after
+# a regular cycle), and after an evacuation that runs out of memory (made to fail in every
+# cycle after at most 0x400 copies).
+run_mode shen-conc-new-objects   "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenConcNewObjectsMB=0
+run_mode shen-conc-threads       "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenConcNewObjectsMB=0 DOTNET_GCShenConcThreads=4 DOTNET_GCShenParallelThreads=4
+run_mode shen-full               "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCShenFull=1
+run_mode shen-full-threads       "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1 DOTNET_GCShenFull=1 DOTNET_GCShenParallelThreads=4
+run_mode shen-pressure-full      "$work/fork" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCHeapHardLimit=0x4000000
+run_mode shen-conc-pressure-full "$work/fork" "${ind[@]}" DOTNET_GCHeapHardLimit=0x4000000
+run_mode shen-conc-evac-oom      "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenEvacOOMStress=0x400
+run_mode shen-conc-evac-oom-threads "$work/fork" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenEvacOOMStress=0x400 DOTNET_GCShenConcThreads=4 DOTNET_GCShenParallelThreads=4
 # The official runtime has no barriers: the concurrent mode must be refused there.
 run_mode shen-official-conc      "$official_root" "${shen_official[@]}" DOTNET_GCShenConcurrent=1 DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
 

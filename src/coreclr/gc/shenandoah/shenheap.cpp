@@ -62,7 +62,9 @@ struct Config
     // watch), concurrent evacuation (the load reference barrier evacuates too) and
     // concurrent reference updating, on the control thread. Needs the barriers, i.e. the
     // forked runtime. 0: every cycle runs in a single pause on the thread that triggers it.
+    // The default where the runtime negotiates the barriers.
     bool     concurrent;
+    bool     concurrentRequested;  // GCShenConcurrent=1 set explicitly
     // Concurrent mode: mark in a single pause; evacuation and reference updating stay
     // concurrent (isolates concurrent marking problems).
     bool     stwMark;
@@ -91,6 +93,20 @@ struct Config
     bool     trace;
     // Minimum allocation budget between cycles, in bytes.
     size_t   minBudget;
+    // Concurrent mode: start a cycle early enough to finish before the allocation budget or
+    // the free regions run out, from the allocation rate and the duration of the last
+    // cycles (like the adaptive heuristic of OpenJDK's Shenandoah). 0: only when they are out.
+    bool     adaptive;
+    // GC worker threads in the pauses (0: the number of processors, at most 8) and in the
+    // concurrent phases (0: a quarter of the pause workers, at least 1).
+    uint32_t parallelThreads;
+    uint32_t concThreads;
+    // Every cycle is a full GC (stop-the-world mark-compact; stress).
+    bool     fullGC;
+    // Stress the out of memory protocol of the evacuation: in each cycle with a collection
+    // set, the evacuation runs out of memory after a random number (1..N) of copies.
+    uint32_t evacOOMStress;
+    size_t newObjectsScanThreshold;  // GCShenConcNewObjectsMB
 };
 
 static Config g_config;
@@ -106,6 +122,9 @@ struct Stats
     volatile int64_t cycles;
     volatile int64_t concurrentCycles;   // started as concurrent cycles
     volatile int64_t degeneratedCycles;  // concurrent cycles finished in a pause
+    volatile int64_t fullGCs;            // stop-the-world mark-compact collections
+    volatile int64_t evacuationOOMs;     // cycles whose evacuation ran out of memory (then a full GC)
+    volatile int64_t compactedBytes;     // moved by the full GCs
     volatile int64_t updateRefsPhases;
     volatile int64_t csetRegions;
     volatile int64_t evacuatedBytes;
@@ -114,9 +133,12 @@ struct Stats
     volatile int64_t freedRegions;       // dead at marking + cset
     volatile int64_t precleanedPages;    // dirty pages rescanned during concurrent marking
     volatile int64_t finalMarkPages;     // dirty pages rescanned at final mark
-    volatile int64_t finalUpdateRefsPages; // dirty pages fixed at final update refs
-    volatile int64_t dirtyPageFixups;    // references fixed there (heap to heap copies)
+    volatile int64_t concurrentNewObjectBytes; // allocated during marking, traced concurrently
+    volatile int64_t finalMarkNewObjectBytes;  // ... traced at final mark
     volatile int64_t allocationStalls;   // allocations that waited for the running cycle
+    volatile int64_t budgetTriggers;     // concurrent cycles started: the budget was spent
+    volatile int64_t regionTriggers;     // ... the free regions ran low
+    volatile int64_t adaptiveTriggers;   // ... predicted to run out during a cycle
     volatile int64_t lrbSlowCalls;
     volatile int64_t lrbForwarded;       // slow path calls that returned a forwardee
     volatile int64_t bulkCopies;
@@ -136,15 +158,21 @@ static void PrintStats()
 {
     fprintf(stderr,
         "[shenandoah] cycles: %lld, concurrent: %lld, degenerated: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
-        "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, %lld at final update refs (fixed refs: %lld), allocation stalls: %lld\n"
+        "[shenandoah] full gcs: %lld, evacuation out of memory: %lld, moved by full gcs: %lld KB\n"
+        "[shenandoah] triggers: budget %lld, free regions %lld, adaptive %lld\n"
+        "[shenandoah] objects allocated during marking: %lld KB traced concurrently, %lld KB at final mark\n"
+        "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, allocation stalls: %lld\n"
         "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots: %lld\n"
         "[shenandoah] pauses: %lld, total pause: %lld us, max pause: %lld us\n",
         (long long)g_stats.cycles, (long long)g_stats.concurrentCycles, (long long)g_stats.degeneratedCycles,
         (long long)g_stats.updateRefsPhases, (long long)g_stats.csetRegions,
         (long long)(g_stats.evacuatedBytes / 1024), (long long)g_stats.freedRegions,
+        (long long)g_stats.fullGCs, (long long)g_stats.evacuationOOMs, (long long)(g_stats.compactedBytes / 1024),
+        (long long)g_stats.budgetTriggers, (long long)g_stats.regionTriggers, (long long)g_stats.adaptiveTriggers,
+        (long long)(g_stats.concurrentNewObjectBytes / 1024), (long long)(g_stats.finalMarkNewObjectBytes / 1024),
         (long long)g_stats.mutatorEvacuations, (long long)g_stats.evacuationRaces,
         (long long)g_stats.precleanedPages, (long long)g_stats.finalMarkPages,
-        (long long)g_stats.finalUpdateRefsPages, (long long)g_stats.dirtyPageFixups, (long long)g_stats.allocationStalls,
+        (long long)g_stats.allocationStalls,
         (long long)g_stats.lrbSlowCalls, (long long)g_stats.lrbForwarded,
         (long long)g_stats.bulkCopies, (long long)g_stats.bulkCopyFixups, (long long)g_stats.staleRoots,
         (long long)g_stats.pauses, (long long)g_stats.totalPauseUs, (long long)g_stats.maxPauseUs);
@@ -154,9 +182,10 @@ static void PrintStats()
 // IGCHeap::Initialize.
 static void LoadConfig()
 {
-    // GCShenConcurrentWindow is the knob of the previous stage (a window between two
-    // pauses); it now enables the concurrent cycles too.
-    g_config.concurrent = (GetConfig("GCShenConcurrent", 0) != 0) || (GetConfig("GCShenConcurrentWindow", 0) != 0);
+    // GCShenConcurrentWindow is the knob of an earlier stage: an alias.
+    int64_t concurrent = GetConfig("GCShenConcurrent", GetConfig("GCShenConcurrentWindow", -1));
+    g_config.concurrent = concurrent != 0;
+    g_config.concurrentRequested = concurrent > 0;
     g_config.stwMark = GetConfig("GCShenStwMark", 0) != 0;
     g_config.inducedConcurrent = GetConfig("GCShenInducedConcurrent", 0) != 0;
     g_config.continuous = GetConfig("GCShenContinuous", 0) != 0;
@@ -168,6 +197,15 @@ static void LoadConfig()
     g_config.reportStaleRoots = verifyLevel >= 2;
     g_config.stats = GetConfig("GCShenStats", 0) != 0;
     g_config.trace = GetConfig("GCShenTrace", 0) != 0;
+    g_config.adaptive = GetConfig("GCShenAdaptive", 1) != 0;
+    g_config.fullGC = GetConfig("GCShenFull", 0) != 0;
+    g_config.parallelThreads = (uint32_t)min(max((int64_t)0, GetConfig("GCShenParallelThreads", 0)), (int64_t)64);
+    g_config.concThreads = (uint32_t)min(max((int64_t)0, GetConfig("GCShenConcThreads", 0)), (int64_t)64);
+    g_config.evacOOMStress = (uint32_t)min(max((int64_t)0, GetConfig("GCShenEvacOOMStress", 0)), (int64_t)0x7fffffff);
+    // Megabytes allocated during concurrent marking above which the new objects are marked
+    // concurrently (0: always, -1: never).
+    int64_t newObjectsMB = GetConfig("GCShenConcNewObjectsMB", 8);
+    g_config.newObjectsScanThreshold = (newObjectsMB < 0) ? SIZE_MAX : (size_t)min(newObjectsMB, (int64_t)1 << 20) << 20;
     size_t gen0size = (size_t)GCConfig::GetGen0Size();
     g_config.minBudget = (gen0size != 0) ? max(gen0size, (size_t)(256 * 1024)) : (size_t)(32 * 1024 * 1024);
 }
@@ -184,6 +222,8 @@ const size_t  MinChunkSize = 8 * 1024;           // allocation context chunk
 const size_t  DirectAllocThreshold = 4 * 1024;   // larger objects get their own chunk
 const size_t  HumongousThreshold = RegionSize / 2;
 const uint32_t MaxChunksPerRegion = 2048;
+const int     MaxNewObjectsRounds = 4;           // see ConcurrentMarkNewObjects
+const size_t  StallBudgetFactor = 4;             // see CheckBudget
 const size_t  CardByteShift = 11;
 const size_t  CardBundleByteShift = 21;
 
@@ -344,7 +384,7 @@ static void VerifyFromSpaceCopy(uint8_t* o)
 //------------------------------------------------------------------------------------------
 // Mark bitmaps
 //
-// The marking bitmap is written by the marking thread only. The complete bitmap is read
+// The marking bitmap is written by the marking threads (atomically). The complete bitmap is read
 // by any thread (object lookups) and, during evacuation, gets the marks of the copies from
 // every evacuating thread: those updates are atomic.
 //------------------------------------------------------------------------------------------
@@ -361,18 +401,17 @@ inline bool IsMarkedIn(const uint64_t* bitmap, const uint8_t* o)
     return (word & ((uint64_t)1 << (bit & 63))) != 0;
 }
 
-// Marking bitmap (single writer). Returns true if the bit was already set.
+// Marking bitmap (marking threads). Returns true if the bit was already set.
 inline bool TestAndSetMarkIn(uint64_t* bitmap, const uint8_t* o)
 {
     size_t bit = MarkBitIndex(o);
     uint64_t mask = (uint64_t)1 << (bit & 63);
-    uint64_t& word = bitmap[bit >> 6];
-    if (word & mask)
+    uint64_t* word = &bitmap[bit >> 6];
+    if ((__atomic_load_n(word, __ATOMIC_RELAXED) & mask) != 0)
     {
         return true;
     }
-    word |= mask;
-    return false;
+    return (__atomic_fetch_or(word, mask, __ATOMIC_RELAXED) & mask) != 0;
 }
 
 inline void AtomicSetMark(uint64_t* bitmap, const uint8_t* o)
@@ -746,6 +785,116 @@ public:
         *o = m_items[--m_count];
         return true;
     }
+
+    size_t Count() const { return m_count; }
+
+    // Moves up to count items from the top of this stack to to. Returns the number moved.
+    size_t MoveTo(MarkStack& to, size_t count)
+    {
+        count = min(count, m_count);
+        for (size_t i = 0; i < count; i++)
+        {
+            to.Push(m_items[--m_count]);
+        }
+        return count;
+    }
+};
+
+//------------------------------------------------------------------------------------------
+// GC worker threads
+//
+// Run(n, fn) calls fn(worker) on n workers, worker 0 being the calling thread, and returns
+// when every call returned. The workers are created at initialization (non-suspendable
+// threads, like the server GC's) and wait for work on their own events.
+//------------------------------------------------------------------------------------------
+
+class WorkerPool
+{
+public:
+    void Initialize(uint32_t count)
+    {
+        m_count = 1;
+        if (count <= 1)
+        {
+            return;
+        }
+        m_startEvents = new (nothrow) GCEvent[count];
+        m_args = new (nothrow) ThreadArg[count];
+        if ((m_startEvents == nullptr) || (m_args == nullptr) || !m_doneEvent.CreateAutoEventNoThrow(FALSE))
+        {
+            return;
+        }
+        for (uint32_t i = 1; i < count; i++)
+        {
+            m_args[i].pool = this;
+            m_args[i].id = i;
+            if (!m_startEvents[i].CreateAutoEventNoThrow(FALSE) ||
+                !GCToEEInterface::CreateThread(&ThreadStart, &m_args[i], false, ".NET Shenandoah GC worker"))
+            {
+                break;
+            }
+            m_count = i + 1;
+        }
+    }
+
+    uint32_t Count() const { return m_count; }
+
+    template <typename TFn>
+    void Run(uint32_t n, TFn& fn)
+    {
+        n = max((uint32_t)1, min(n, m_count));
+        if (n == 1)
+        {
+            fn(0);
+            return;
+        }
+        m_task = [](void* context, uint32_t worker) { (*(TFn*)context)(worker); };
+        m_context = &fn;
+        VolatileStore((int32_t*)&m_pending, (int32_t)(n - 1));
+        for (uint32_t i = 1; i < n; i++)
+        {
+            m_startEvents[i].Set();
+        }
+        fn(0);
+        while (VolatileLoad(&m_pending) != 0)
+        {
+            m_doneEvent.Wait(INFINITE, FALSE);
+        }
+    }
+
+private:
+    struct ThreadArg
+    {
+        WorkerPool* pool;
+        uint32_t id;
+    };
+
+    static void ThreadStart(void* arg)
+    {
+        ThreadArg* a = (ThreadArg*)arg;
+        a->pool->ThreadLoop(a->id);
+    }
+
+    void ThreadLoop(uint32_t id)
+    {
+        while (true)
+        {
+            m_startEvents[id].Wait(INFINITE, FALSE);
+            m_task(m_context, id);
+            if (Interlocked::Decrement(&m_pending) == 0)
+            {
+                m_doneEvent.Set();
+            }
+        }
+    }
+
+    uint32_t m_count = 1;
+    GCEvent* m_startEvents = nullptr;
+    ThreadArg* m_args = nullptr;
+    GCEvent m_doneEvent;
+    volatile int32_t m_pending = 0;
+    void (*m_task)(void*, uint32_t) = nullptr;
+    void* m_context = nullptr;
 };
 
 //------------------------------------------------------------------------------------------
@@ -757,6 +906,7 @@ enum class CollectReason
     Induced,      // GC.Collect
     Budget,       // the allocation budget is spent
     OutOfMemory,  // no region left
+    Compact,      // no region left after a regular cycle: full GC
 };
 
 class Heap : public IGCHeapInternal
@@ -904,17 +1054,17 @@ public:
 
 private:
     // allocation
-    Region* TakeFreeRegion(RegionKind kind, bool forGC = false);
+    Region* TakeFreeRegion(RegionKind kind, bool useReserve = false);
     size_t FreeRegionCount() const { return (m_maxRegions > m_usedRegionCount) ? m_maxRegions - m_usedRegionCount : 0; }
-    Region* TakeHumongousRegions(size_t size);
+    Region* TakeHumongousRegions(size_t size, bool useReserve);
     bool CommitRegion(Region* r);
     void FreeRegion(Region* r);
     void ReleaseUnusedRegion(Region* r);
     static void PrepareBitmaps(Region* r);
     bool PublishChunk(Region* r, uint8_t* chunkStart);
-    uint8_t* AllocateDirect(Region** allocRegion, RegionKind kind, size_t size);
-    uint8_t* AllocateChunk(gc_alloc_context* acontext, size_t size);
-    uint8_t* TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t flags);
+    uint8_t* AllocateDirect(Region** allocRegion, RegionKind kind, size_t size, bool useReserve);
+    uint8_t* AllocateChunk(gc_alloc_context* acontext, size_t size, bool useReserve);
+    uint8_t* TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t flags, bool useReserve);
     void RetireAllocContext(gc_alloc_context* acontext);
     void RetireAllocContexts();
     static void RetireAllocContextCallback(gc_alloc_context* acontext, void* param);
@@ -924,15 +1074,19 @@ private:
     bool UseControlThread();
     bool EnsureControlThread();
     void CheckBudget();
+    bool AdaptiveTrigger();
+    void RecordCycleStart();
+    void RecordCycleEnd(bool measured);
     void HandleAllocationFailure(int attempt);
-    void CollectInline(CollectReason reason);
-    void RequestFullCycle(bool stw);
+    void CollectInline(CollectReason reason, uint32_t gcReason = UINT32_MAX);
+    void RequestFullCycle(bool stw, bool compact, uint32_t gcReason);
     template <typename TCond> void WaitForCycles(TCond cond);
     static void ControlThreadStart(void* arg);
     void ControlThreadLoop();
 
     // cycle driver
-    void RunCycle(bool stw, bool induced);
+    void RunCycle(bool stw, bool induced, bool full, uint32_t gcReason);
+    void FireCycleEndEvents();
     template <typename TFn> void RunPause(TFn fn);
     template <typename TFn> void RunConcurrent(TFn fn);
     void SuspendForPause();
@@ -944,6 +1098,7 @@ private:
     void InitMark(bool concurrentMarking);
     bool ConcurrentMark(bool concurrent);
     void FinalMark();
+    void CompleteMarking(bool concurrentMarking);
     bool ConcurrentEvacuate(bool concurrent);
     bool ConcurrentCoalesce(bool concurrent);
     void InitUpdateRefs();
@@ -952,22 +1107,44 @@ private:
     void EndCycle();
     bool ResetMarkingBitmap(bool concurrent);
 
+    // full GC (stop-the-world mark-compact)
+    void FullCollect(bool standalone);
+    void ResolveForwardedRoots();
+    void PlanCompaction();
+    void UpdateReferencesForCompaction();
+    void MoveObjects();
+    void FinishCompaction();
+    static uint8_t* CompactedAddress(uint8_t* o);
+    static uint8_t* CompactedAddressOfReference(uint8_t* p, bool interior);
+    static void CompactRelocateCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
+
     // marking
-    void MarkObject(uint8_t* o);
+    void MarkObject(uint8_t* o, MarkStack* stack);
+    void ScanObject(uint8_t* o, MarkStack* stack);
     bool DrainMarkStack(bool concurrent);
+    void MarkWorker(uint32_t worker, bool concurrent);
+    void ShareMarkWork(MarkStack& local);
+    bool TakeMarkWork(MarkStack& local);
+    template <typename TFn> bool ParallelForRegions(bool concurrent, TFn fn);
+    template <typename TFn> bool ParallelForRegionsByWorker(bool concurrent, TFn fn);
+    template <typename TBefore> bool MarkAndTraceNewObjects(Region* r, uint8_t* from, uint8_t* to, MarkStack* stack, size_t& counter, TBefore before);
     void MarkNewObjects();
     bool ScanDirtyPages(bool concurrent);
+    void PrepareNewObjectsScan();
+    bool ConcurrentMarkNewObjects(bool concurrent);
     void ScanDirtyPage(Region* r, uint8_t* pageStart, uint8_t* pageEnd);
     void ScanDependentHandles(ScanContext* sc);
     void SetWriteWatch(bool enable);
     void ClearWriteWatchTable();
-    void UpdateDirtyPages();
     void FreeDeadRegions();
     static void PromoteCallback(Object** ppObject, ScanContext* sc, uint32_t flags);
 
     // evacuation and reference updating
     void SelectCollectionSet();
     uint8_t* EvacuateObject(uint8_t* o);
+    bool EnterEvacuation();
+    void LeaveEvacuation();
+    uint8_t* ResolveAfterEvacuationOOM(uint8_t* o);
     uint8_t* EvacuationAllocate(size_t size);
     Region* TakeEvacuationRegion();
     void CoalesceDeadSpace(Region* r);
@@ -1008,7 +1185,9 @@ private:
     // filled the heap (otherwise every region could end up partly live and none evacuable).
     size_t m_mutatorReserve = 0;
     size_t m_triggerFreeRegions = 0;             // concurrent mode: start a cycle at this many free regions
+    size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
     uint32_t* m_csetCandidates = nullptr;
+    uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
     volatile size_t m_allocatedSinceCycle = 0;   // since the last init mark
     uint64_t m_totalAllocatedBytes = 0;
 
@@ -1018,12 +1197,23 @@ private:
     Region** m_evacReserve = nullptr;        // regions reserved at final mark
     size_t m_evacReserveCount = 0;
     size_t m_evacReserveUsed = 0;
+    // Out of memory during the evacuation (see EvacuateObject): once set, no object is
+    // evacuated any more and the cycle ends with a full GC.
+    volatile int32_t m_evacThreads = 0;      // threads copying an object
+    volatile int32_t m_evacOOM = 0;
+    volatile int64_t m_evacOOMCountdown = 0; // GCShenEvacOOMStress
 
     // requests (m_requestLock)
     SpinLock m_requestLock;
     volatile bool m_cycleRequested = false;      // the budget asks for a concurrent cycle
     uint64_t m_fullRequested = 0;                // tickets of the requests for a full cycle
     bool m_fullRequestStw = false;               // a pending full cycle request wants a pause
+    uint32_t m_fullRequestReason = reason_induced; // gc_reason of the last full cycle request
+    // GC events (GCStart_V2 at the first pause of a cycle, GCEnd_V1 at its end)
+    uint32_t m_cycleReason = reason_alloc_soh;
+    uint32_t m_cycleIndex = 0;
+    bool m_startEventPending = false;
+    bool m_fullRequestCompact = false;           // a pending full cycle request wants a full GC
     volatile uint64_t m_fullCompleted = 0;       // last ticket served
     volatile bool m_degenerateRequested = false; // finish the running cycle in one pause
     volatile uint64_t m_cyclesCompleted = 0;
@@ -1044,15 +1234,30 @@ private:
     bool m_degenerated = false;             // the rest of the cycle runs in the current pause
     volatile bool m_cycleStw = false;       // the cycle started as a stop-the-world cycle
     bool m_inducedCycle = false;
+    size_t m_allocatedAtNewObjectsScan = 0; // m_allocatedSinceCycle at PrepareNewObjectsScan
     bool m_skipNewObjects = false;          // concurrent marking: objects above markTams are live
     bool m_markingActive = false;           // final mark: IsPromoted reads the marking bitmap
+    bool m_resolveForwarded = false;        // full GC after an evacuation: marking resolves forwarded objects
+    bool m_inFullGC = false;
+    size_t m_fullGCCount = 0;
     bool m_writeWatchEnabled = false;
     bool m_haveCset = false;
     bool m_foundFinalizers = false;
     bool m_enableFinalization = false;      // after the pause
     int64_t m_pauseStart = 0;
+    int64_t m_suspendedAt = 0;
     size_t m_pauseCount = 0;
     size_t m_budget = 0;
+    // adaptive heuristic: written by the thread that runs the cycles, read by the allocators
+    int64_t m_cycleStartTicks = 0;
+    uint64_t m_allocatedAtCycleStart = 0;
+    double m_avgAllocRate = 0;                   // bytes per second between cycle starts
+    double m_avgCycleSeconds = 0;                // concurrent cycles that did not degenerate
+    size_t m_cyclesMeasured = 0;
+    volatile int64_t m_lastCycleEndTicks = 0;
+    volatile size_t m_allocatedAtCycleEnd = 0;   // m_allocatedSinceCycle then
+    volatile size_t m_expectedCycleAllocation = 0; // bytes allocated during an average cycle
+    volatile uint64_t m_avgCycleMicros = 0;
     size_t m_liveAfterLastGC = 0;
     size_t m_markedBytes = 0;
     volatile size_t m_gcCount = 0;
@@ -1062,7 +1267,15 @@ private:
     int64_t m_totalPauseDuration = 0;
     int64_t m_qpf = 1;
     size_t m_staleRoots = 0;
-    MarkStack m_markStack;
+    MarkStack m_markStack;                  // also the shared pool of the marking workers
+    SpinLock m_markLock;                    // m_markStack while the workers mark
+    volatile size_t m_sharedMarkCount = 0;  // m_markStack count, read without the lock
+    volatile int32_t m_activeMarkers = 0;
+    volatile int32_t m_markAborted = 0;
+    MarkStack* m_workerStacks = nullptr;    // per worker
+    WorkerPool m_workers;
+    uint32_t m_pauseThreads = 1;            // workers in the pauses
+    uint32_t m_concThreads = 1;             // workers in the concurrent phases
     FinalizeQueue m_finalizeQueue;
     GCEvent m_waitForGCEvent;
 
@@ -1103,7 +1316,10 @@ HRESULT Heap::Initialize()
         // The runtime did not ask for the barrier requirements: it has no load reference
         // barrier, so every cycle has to complete in one pause.
         g_config.concurrent = false;
-        GCToEEInterface::LogErrorToHost("Shenandoah GC: the runtime does not support load reference barriers, GCShenConcurrent is ignored");
+        if (g_config.concurrentRequested)
+        {
+            GCToEEInterface::LogErrorToHost("Shenandoah GC: the runtime does not support load reference barriers, GCShenConcurrent is ignored");
+        }
     }
 
     // Reserve the heap range.
@@ -1143,6 +1359,8 @@ HRESULT Heap::Initialize()
         r->top = r->start;
         r->tams = r->start;
         r->markTams = r->start;
+        r->newObjectsTop = r->start;
+        r->newObjectsScanned = r->start;
         r->updateWatermark = r->start;
         r->kind = RegionKind::Free;
     }
@@ -1159,10 +1377,12 @@ HRESULT Heap::Initialize()
     m_maxRegions = min(g_regionCount, m_commitLimit / RegionSize);
     m_mutatorReserve = min(max((size_t)3, m_maxRegions / 20), m_maxRegions / 4);
     m_triggerFreeRegions = m_mutatorReserve + m_maxRegions / 4;
+    m_stallFreeRegions = m_mutatorReserve + max((size_t)1, m_maxRegions / 16);
 
     m_evacReserve = new (nothrow) Region*[g_regionCount];
     m_csetCandidates = new (nothrow) uint32_t[g_regionCount];
-    if ((m_evacReserve == nullptr) || (m_csetCandidates == nullptr))
+    m_nextCompactible = new (nothrow) uint32_t[g_regionCount];
+    if ((m_evacReserve == nullptr) || (m_csetCandidates == nullptr) || (m_nextCompactible == nullptr))
     {
         return E_OUTOFMEMORY;
     }
@@ -1208,6 +1428,19 @@ HRESULT Heap::Initialize()
     }
 
     if (!m_finalizeQueue.Initialize())
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    // GC worker threads.
+    uint32_t processors = max((uint32_t)1, GCToEEInterface::GetCurrentProcessCpuCount());
+    uint32_t pauseThreads = (g_config.parallelThreads != 0) ? g_config.parallelThreads : min(processors, (uint32_t)8);
+    uint32_t concThreads = (g_config.concThreads != 0) ? g_config.concThreads : max((uint32_t)1, pauseThreads / 4);
+    m_workers.Initialize(max(pauseThreads, concThreads));
+    m_pauseThreads = min(pauseThreads, m_workers.Count());
+    m_concThreads = min(concThreads, m_workers.Count());
+    m_workerStacks = new (nothrow) MarkStack[m_workers.Count()];
+    if (m_workerStacks == nullptr)
     {
         return E_OUTOFMEMORY;
     }
@@ -1296,6 +1529,8 @@ static void InitRegionForUse(Region* r, RegionKind kind, uint8_t* top)
     r->top = top;
     r->tams = r->start;
     r->markTams = r->start;
+    r->newObjectsTop = r->start;
+    r->newObjectsScanned = r->start;
     r->updateWatermark = r->start;
     r->liveBytes = 0;
     r->humongousCount = 0;
@@ -1325,9 +1560,9 @@ void Heap::PrepareBitmaps(Region* r)
 }
 
 // Heap lock held.
-Region* Heap::TakeFreeRegion(RegionKind kind, bool forGC)
+Region* Heap::TakeFreeRegion(RegionKind kind, bool useReserve)
 {
-    if (!forGC && (FreeRegionCount() <= m_mutatorReserve))
+    if (!useReserve && (FreeRegionCount() <= m_mutatorReserve))
     {
         // The last free regions are kept for the evacuation (see m_mutatorReserve).
         return nullptr;
@@ -1353,10 +1588,10 @@ Region* Heap::TakeFreeRegion(RegionKind kind, bool forGC)
 }
 
 // Heap lock held. Returns the first region of a run large enough for the object.
-Region* Heap::TakeHumongousRegions(size_t size)
+Region* Heap::TakeHumongousRegions(size_t size, bool useReserve)
 {
     size_t count = (size + RegionSize - 1) >> RegionShift;
-    if (FreeRegionCount() < count + m_mutatorReserve)
+    if (FreeRegionCount() < count + (useReserve ? 0 : m_mutatorReserve))
     {
         return nullptr;
     }
@@ -1500,7 +1735,7 @@ void Heap::RetireAllocContexts()
 
 // Heap lock held. Carves 'size' bytes from the allocation region (taking a new one if
 // needed). Returns the object pointer.
-uint8_t* Heap::AllocateDirect(Region** allocRegion, RegionKind kind, size_t size)
+uint8_t* Heap::AllocateDirect(Region** allocRegion, RegionKind kind, size_t size, bool useReserve)
 {
     Region* r = *allocRegion;
     if ((r == nullptr) || ((size_t)(RegionEnd(r) - r->top) < size) || (r->chunkCount == MaxChunksPerRegion))
@@ -1510,7 +1745,7 @@ uint8_t* Heap::AllocateDirect(Region** allocRegion, RegionKind kind, size_t size
             r->isAllocRegion = false;
         }
         *allocRegion = nullptr;
-        r = TakeFreeRegion(kind);
+        r = TakeFreeRegion(kind, useReserve);
         if (r == nullptr)
         {
             return nullptr;
@@ -1527,7 +1762,7 @@ uint8_t* Heap::AllocateDirect(Region** allocRegion, RegionKind kind, size_t size
 
 // Heap lock held. Gives the allocation context a new chunk and allocates 'size' bytes
 // from it. Returns the object pointer.
-uint8_t* Heap::AllocateChunk(gc_alloc_context* acontext, size_t size)
+uint8_t* Heap::AllocateChunk(gc_alloc_context* acontext, size_t size, bool useReserve)
 {
     Region* r = m_mutatorRegion;
     size_t needed = size + MinObjectSize;   // leave room for the free object at retirement
@@ -1538,7 +1773,7 @@ uint8_t* Heap::AllocateChunk(gc_alloc_context* acontext, size_t size)
             r->isAllocRegion = false;
         }
         m_mutatorRegion = nullptr;
-        r = TakeFreeRegion(RegionKind::Regular);
+        r = TakeFreeRegion(RegionKind::Regular, useReserve);
         if (r == nullptr)
         {
             return nullptr;
@@ -1561,7 +1796,7 @@ uint8_t* Heap::AllocateChunk(gc_alloc_context* acontext, size_t size)
     return obj;
 }
 
-uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t flags)
+uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t flags, bool useReserve)
 {
     uint8_t* obj = nullptr;
     Region* zeroRegion = nullptr;
@@ -1574,7 +1809,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
 
         if (size >= HumongousThreshold)
         {
-            Region* r = TakeHumongousRegions(size);
+            Region* r = TakeHumongousRegions(size, useReserve);
             if (r != nullptr)
             {
                 // The memory of every region of the run must be zero.
@@ -1593,7 +1828,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
         }
         else if ((flags & GC_ALLOC_PINNED_OBJECT_HEAP) != 0)
         {
-            obj = AllocateDirect(&m_pinnedRegion, RegionKind::Pinned, size);
+            obj = AllocateDirect(&m_pinnedRegion, RegionKind::Pinned, size, useReserve);
             if (obj != nullptr)
             {
                 zeroRegion = m_pinnedRegion;
@@ -1605,7 +1840,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
         }
         else if (((flags & GC_ALLOC_LARGE_OBJECT_HEAP) != 0) || (size >= DirectAllocThreshold))
         {
-            obj = AllocateDirect(&m_mutatorRegion, RegionKind::Regular, size);
+            obj = AllocateDirect(&m_mutatorRegion, RegionKind::Regular, size, useReserve);
             if (obj != nullptr)
             {
                 zeroRegion = m_mutatorRegion;
@@ -1621,7 +1856,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
         else
         {
             RetireAllocContext(acontext);
-            obj = AllocateChunk(acontext, size);
+            obj = AllocateChunk(acontext, size, useReserve);
             if (obj != nullptr)
             {
                 zeroRegion = m_mutatorRegion;
@@ -1671,12 +1906,15 @@ Object* Heap::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
     // Start a cycle when the budget is spent (or wait for the running one).
     CheckBudget();
 
-    uint8_t* obj = TryAllocate(acontext, size, flags);
+    uint8_t* obj = TryAllocate(acontext, size, flags, /* useReserve */ false);
     for (int attempt = 0; (obj == nullptr) && (attempt < 3); attempt++)
     {
-        // Out of regions: let a cycle free some and retry.
+        // Out of regions: let a cycle free some and retry. The first retry follows a regular
+        // cycle, the next ones a full GC; the last one may take the regions kept for the
+        // evacuation (a cycle that has no room to evacuate ends with a full GC, which
+        // compacts in place).
         HandleAllocationFailure(attempt);
-        obj = TryAllocate(acontext, size, flags);
+        obj = TryAllocate(acontext, size, flags, /* useReserve */ attempt == 2);
     }
     if (obj == nullptr)
     {
@@ -1951,6 +2189,10 @@ bool Heap::IsPromoted(Object* object)
     }
     if (m_markingActive)
     {
+        if (m_resolveForwarded && RegionOf(o)->inCset && IsForwarded(o))
+        {
+            o = Forwardee(o);
+        }
         return IsMarkedIn(g_markingBitmap, o);
     }
     Region* r = RegionOf(o);
@@ -2009,6 +2251,13 @@ Object* Heap::LoadReferenceBarrierSlow(Object* obj)
         Interlocked::Increment(&g_stats.mutatorEvacuations);
         return (Object*)g_heap->EvacuateObject(o);
     }
+    if (g_heap->m_inFullGC)
+    {
+        // Full GC after an evacuation that ran out of memory (the VM reads handles through
+        // the barrier while the stacks are scanned): the objects that were not evacuated
+        // stay where they are.
+        return obj;
+    }
     // Every live object of the cset is evacuated by init update refs: the mutator reached a
     // dead object, the heap is corrupt.
     FatalError("Shenandoah GC: load reference barrier found an unforwarded object in the collection set");
@@ -2034,18 +2283,24 @@ void Heap::LoadReferenceBarrierBulkCopy(void* dest, const void* src, size_t len)
     {
         FatalError("Shenandoah GC: bulk copy barrier source spans several objects");
     }
+    // A heap destination may be stored to by other threads meanwhile (and updated by the
+    // GC): compare-and-swap. The stack or native memory belongs to this thread.
+    bool heapDest = InHeap(dest);
     GCDescEnumerateRefSlots(mt, o, size, [&](uint8_t** slot)
     {
         if (((uint8_t*)slot >= s) && ((uint8_t*)slot < s + len))
         {
             Object** d = (Object**)((uint8_t*)dest + ((uint8_t*)slot - s));
-            Object* value = *d;
+            Object* value = VolatileLoadWithoutBarrier(d);
             if (value != nullptr)
             {
                 Object* resolved = LoadReferenceBarrierSlow(value);
                 if (resolved != value)
                 {
-                    *d = resolved;
+                    if (heapDest)
+                        Interlocked::CompareExchangePointer(d, resolved, value);
+                    else
+                        *d = resolved;
                     if (g_config.stats)
                         Interlocked::Increment(&g_stats.bulkCopyFixups);
                 }
@@ -2066,12 +2321,16 @@ void Heap::LoadReferenceBarrierBulkCopy(void* dest, const void* src, size_t len)
 
 HRESULT Heap::GarbageCollect(int generation, bool low_memory_p, int mode)
 {
+    // GC.Collect(..., compacting: true), GCCollectionMode.Aggressive and low memory: a full
+    // GC, which also compacts the regions that are not worth evacuating.
+    bool compact = low_memory_p || ((mode & (collection_compacting | collection_aggressive)) != 0);
+    uint32_t gcReason = low_memory_p ? reason_lowmemory : (compact ? reason_induced_compacting : reason_induced);
     if (!UseControlThread())
     {
-        CollectInline(low_memory_p ? CollectReason::OutOfMemory : CollectReason::Induced);
+        CollectInline(compact ? CollectReason::Compact : CollectReason::Induced, gcReason);
         return S_OK;
     }
-    RequestFullCycle(/* stw */ low_memory_p || !g_config.inducedConcurrent);
+    RequestFullCycle(/* stw */ compact || !g_config.inducedConcurrent, compact, gcReason);
     return S_OK;
 }
 
@@ -2124,9 +2383,14 @@ void Heap::CheckBudget()
     // A concurrent cycle also starts when the free regions run low: it has to finish (and
     // free its cset) before the mutator reaches the reserve.
     bool lowOnRegions = FreeRegionCount() <= m_triggerFreeRegions;
+    bool early = false;
     if (!budgetSpent && !lowOnRegions)
     {
-        return;
+        if (VolatileLoad(&m_cycleActive) || VolatileLoad(&m_cycleRequested) || !AdaptiveTrigger())
+        {
+            return;
+        }
+        early = true;
     }
     if (!UseControlThread())
     {
@@ -2141,24 +2405,100 @@ void Heap::CheckBudget()
         if (!VolatileLoad(&m_cycleRequested))
         {
             VolatileSet(&m_cycleRequested, true);
+            Interlocked::Increment(early ? &g_stats.adaptiveTriggers :
+                                   (budgetSpent ? &g_stats.budgetTriggers : &g_stats.regionTriggers));
             m_controlEvent.Set();
         }
         return;
     }
-    // The mutator allocated a whole budget since the running cycle started: wait for the
-    // cycle to end (pacing; the cycle itself never waits for the mutator to allocate).
+    // The mutator allocated several budgets since the running cycle started (the collector
+    // does not keep up: bound the growth of the heap), or is about to reach the evacuation
+    // reserve: wait for the cycle to end (the cycle itself never waits for the mutator to
+    // allocate). One budget is not enough: a cycle commonly lasts longer than it takes to
+    // allocate the size of the live data, and the mutator would then wait for most cycles.
+    bool overspent = VolatileLoad(&m_allocatedSinceCycle) / StallBudgetFactor >= m_budget;
+    if (!overspent && (FreeRegionCount() > m_stallFreeRegions))
+    {
+        return;
+    }
     Interlocked::Increment(&g_stats.allocationStalls);
     uint64_t completed = VolatileLoad(&m_cyclesCompleted);
     WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
+}
+
+// Concurrent mode, no cycle running: true if the mutator is expected to spend the rest of
+// the budget, or of the free regions (except the evacuation reserve), before a cycle started
+// now could finish. The expected allocation is the larger of the average rate and the rate
+// since the last cycle (a spike), times the average cycle duration, plus a margin.
+bool Heap::AdaptiveTrigger()
+{
+    if (!g_config.adaptive || (m_cyclesMeasured == 0))
+    {
+        return false;
+    }
+    size_t allocated = VolatileLoad(&m_allocatedSinceCycle);
+    size_t budgetLeft = (m_budget > allocated) ? m_budget - allocated : 0;
+    size_t freeRegions = FreeRegionCount();
+    size_t regionsLeft = ((freeRegions > m_mutatorReserve) ? freeRegions - m_mutatorReserve : 0) * RegionSize;
+    size_t available = min(budgetLeft, regionsLeft);
+
+    size_t expected = VolatileLoad(&m_expectedCycleAllocation);
+    int64_t since = GCToOSInterface::QueryPerformanceCounter() - VolatileLoad(&m_lastCycleEndTicks);
+    uint64_t cycleMicros = VolatileLoad(&m_avgCycleMicros);
+    if (since > 0)
+    {
+        // Bytes per microsecond since the last cycle, times the cycle duration.
+        double micros = (double)since * 1000000.0 / (double)m_qpf;
+        if (micros >= 1000.0)
+        {
+            size_t sinceEnd = allocated - min(allocated, VolatileLoad(&m_allocatedAtCycleEnd));
+            expected = max(expected, (size_t)((double)sinceEnd / micros * (double)cycleMicros));
+        }
+    }
+    // 25% for the variation of the cycle duration, and 5% of the budget for allocation spikes.
+    size_t margin = expected / 4 + m_budget / 20;
+    return available <= expected + margin;
+}
+
+// The thread that runs the cycles, when a cycle starts: the allocation rate since the last one.
+void Heap::RecordCycleStart()
+{
+    int64_t now = GCToOSInterface::QueryPerformanceCounter();
+    uint64_t allocated = VolatileLoad(&m_totalAllocatedBytes);
+    if ((m_cycleStartTicks != 0) && (now > m_cycleStartTicks))
+    {
+        double seconds = (double)(now - m_cycleStartTicks) / (double)m_qpf;
+        double rate = (double)(allocated - m_allocatedAtCycleStart) / seconds;
+        m_avgAllocRate = (m_avgAllocRate == 0) ? rate : 0.7 * m_avgAllocRate + 0.3 * rate;
+    }
+    m_cycleStartTicks = now;
+    m_allocatedAtCycleStart = allocated;
+}
+
+// When a cycle ends. Only the concurrent cycles that did not degenerate give the duration a
+// cycle needs to run concurrently.
+void Heap::RecordCycleEnd(bool measured)
+{
+    int64_t now = GCToOSInterface::QueryPerformanceCounter();
+    if (measured && (now > m_cycleStartTicks))
+    {
+        double seconds = (double)(now - m_cycleStartTicks) / (double)m_qpf;
+        m_avgCycleSeconds = (m_cyclesMeasured == 0) ? seconds : 0.7 * m_avgCycleSeconds + 0.3 * seconds;
+        m_cyclesMeasured++;
+        VolatileSet(&m_avgCycleMicros, (uint64_t)(m_avgCycleSeconds * 1000000.0));
+        VolatileSet(&m_expectedCycleAllocation, (size_t)(m_avgAllocRate * m_avgCycleSeconds));
+    }
+    VolatileSet(&m_allocatedAtCycleEnd, VolatileLoad(&m_allocatedSinceCycle));
+    VolatileSet(&m_lastCycleEndTicks, now);
 }
 
 void Heap::HandleAllocationFailure(int attempt)
 {
     if (!UseControlThread())
     {
-        // A full cycle in a single pause. The first attempts may find that another thread
+        // A cycle in a single pause, then full GCs. They may find that another thread
         // collected meanwhile.
-        CollectInline(CollectReason::OutOfMemory);
+        CollectInline((attempt == 0) ? CollectReason::OutOfMemory : CollectReason::Compact);
         return;
     }
     if ((attempt == 0) && VolatileLoad(&m_cycleActive))
@@ -2169,32 +2509,51 @@ void Heap::HandleAllocationFailure(int attempt)
         WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
         return;
     }
-    RequestFullCycle(/* stw */ true);
+    RequestFullCycle(/* stw */ true, /* compact */ attempt != 0, reason_oos_soh);
 }
 
-// Runs a full cycle in a single pause on the calling thread.
-void Heap::CollectInline(CollectReason reason)
+// Runs a full cycle in a single pause on the calling thread. gcReason: the gc_reason of the
+// GC events (by default from reason).
+void Heap::CollectInline(CollectReason reason, uint32_t gcReason)
 {
+    if (gcReason == UINT32_MAX)
+    {
+        gcReason = (reason == CollectReason::Induced) ? reason_induced :
+                   ((reason == CollectReason::Budget) ? reason_alloc_soh : reason_oos_soh);
+    }
     size_t gcCountBefore = VolatileLoad(&m_gcCount);
+    size_t fullGCCountBefore = VolatileLoad(&m_fullGCCount);
 
     SpinLockHolder holder(&m_gcLock, /* allowSuspension */ true);
 
-    if ((reason != CollectReason::Induced) && (VolatileLoad(&m_gcCount) != gcCountBefore))
+    if (((reason == CollectReason::Budget) || (reason == CollectReason::OutOfMemory)) &&
+        (VolatileLoad(&m_gcCount) != gcCountBefore))
     {
         // Another thread collected meanwhile.
         return;
     }
-    RunCycle(/* stw */ true, reason == CollectReason::Induced);
+    if ((reason == CollectReason::Compact) && (VolatileLoad(&m_fullGCCount) != fullGCCountBefore))
+    {
+        // Another thread ran a full GC meanwhile.
+        return;
+    }
+    bool full = (reason == CollectReason::Compact) || g_config.fullGC;
+    RunCycle(/* stw */ true, reason == CollectReason::Induced, full, gcReason);
     VolatileSet(&m_cyclesCompleted, m_cyclesCompleted + 1);
 }
 
 // Asks the control thread for a full cycle that starts after this call, and waits for it.
-void Heap::RequestFullCycle(bool stw)
+void Heap::RequestFullCycle(bool stw, bool compact, uint32_t gcReason)
 {
     uint64_t ticket;
     {
         SpinLockHolder holder(&m_requestLock);
         ticket = ++m_fullRequested;
+        m_fullRequestReason = gcReason;
+        if (compact)
+        {
+            m_fullRequestCompact = true;
+        }
         if (stw)
         {
             m_fullRequestStw = true;
@@ -2241,23 +2600,28 @@ void Heap::ControlThreadLoop()
         {
             uint64_t target;
             bool stw;
+            bool full;
             bool induced;
+            uint32_t gcReason;
             {
                 SpinLockHolder holder(&m_requestLock);
                 target = m_fullRequested;
                 stw = m_fullRequestStw;
+                full = m_fullRequestCompact || g_config.fullGC;
                 induced = (target != m_fullCompleted);
+                gcReason = induced ? m_fullRequestReason : reason_alloc_soh;
                 if (!induced && !m_cycleRequested && !g_config.continuous)
                 {
                     break;
                 }
                 m_fullRequestStw = false;
+                m_fullRequestCompact = false;
                 VolatileSet(&m_cycleRequested, false);
                 VolatileSet(&m_degenerateRequested, false);
             }
 
             // The marking of this cycle starts after every request up to 'target'.
-            RunCycle(stw, induced);
+            RunCycle(stw || full, induced, full, gcReason);
 
             {
                 SpinLockHolder holder(&m_requestLock);
@@ -2278,8 +2642,12 @@ void Heap::ControlThreadLoop()
 // Cycle driver
 //------------------------------------------------------------------------------------------
 
-void Heap::RunCycle(bool stw, bool induced)
+void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
 {
+    m_cycleReason = gcReason;
+    m_cycleIndex = (uint32_t)(VolatileLoad(&m_gcCount) + 1);
+    m_startEventPending = true;
+    FIRE_EVENT(GCTriggered, gcReason);
     m_cycleDoneEvent.Reset();
     VolatileSet(&m_cycleStw, stw);
     m_degenerated = stw;
@@ -2290,12 +2658,26 @@ void Heap::RunCycle(bool stw, bool induced)
     {
         g_stats.concurrentCycles++;
     }
-    Trace(stw ? "start (stop-the-world)" : "start (concurrent)");
+    Trace(full ? "start (full gc)" : (stw ? "start (stop-the-world)" : "start (concurrent)"));
+    RecordCycleStart();
 
-    if (!stw && !g_config.stwMark)
+    if (full)
+    {
+        RunPause([&]() { FullCollect(/* standalone */ true); });
+    }
+    else if (!stw && !g_config.stwMark)
     {
         RunPause([&]() { InitMark(/* concurrentMarking */ true); });
         RunConcurrent([&](bool concurrent) { return ConcurrentMark(concurrent); });
+        // Much allocated during marking: mark it concurrently rather than in the final mark
+        // pause. The mutator allocates meanwhile: a few rounds shorten what is left.
+        m_allocatedAtNewObjectsScan = 0;
+        for (int round = 0; (round < MaxNewObjectsRounds) && !m_eeSuspended &&
+            (VolatileLoad(&m_allocatedSinceCycle) - m_allocatedAtNewObjectsScan >= g_config.newObjectsScanThreshold); round++)
+        {
+            RunPause([&]() { PrepareNewObjectsScan(); });
+            RunConcurrent([&](bool concurrent) { return ConcurrentMarkNewObjects(concurrent); });
+        }
         RunPause([&]() { FinalMark(); });
     }
     else
@@ -2306,12 +2688,25 @@ void Heap::RunCycle(bool stw, bool induced)
     if (m_haveCset)
     {
         RunConcurrent([&](bool concurrent) { return ConcurrentEvacuate(concurrent); });
-        RunConcurrent([&](bool concurrent) { return ConcurrentCoalesce(concurrent); });
-        RunPause([&]() { InitUpdateRefs(); });
-        RunConcurrent([&](bool concurrent) { return ConcurrentUpdateRefs(concurrent); });
-        RunPause([&]() { FinalUpdateRefs(); });
+        if (!VolatileLoad(&m_evacOOM))
+        {
+            RunConcurrent([&](bool concurrent) { return ConcurrentCoalesce(concurrent); });
+        }
+        // The load reference barrier may have run out of memory until this pause.
+        RunPause([&]()
+        {
+            if (VolatileLoad(&m_evacOOM))
+                FullCollect(/* standalone */ false);
+            else
+                InitUpdateRefs();
+        });
+        if (m_haveCset)
+        {
+            RunConcurrent([&](bool concurrent) { return ConcurrentUpdateRefs(concurrent); });
+            RunPause([&]() { FinalUpdateRefs(); });
+        }
     }
-    else
+    else if (!full)
     {
         RunConcurrent([&](bool concurrent) { return ConcurrentCoalesce(concurrent); });
     }
@@ -2321,12 +2716,45 @@ void Heap::RunCycle(bool stw, bool induced)
     {
         g_stats.degeneratedCycles++;
     }
+    RecordCycleEnd(/* measured */ !stw && !m_degenerated);
+    FireCycleEndEvents();
     if (m_eeSuspended)
     {
         ResumeAfterPause();
     }
     VolatileSet(&m_cycleActive, false);
     Trace("end");
+}
+
+// GCEnd_V1 and GCHeapStats_V2 at the end of a cycle: generation 2 is the regular regions, the
+// large object heap the humongous ones (the promoted bytes: what the marking found live).
+void Heap::FireCycleEndEvents()
+{
+    m_startEventPending = false;
+    FIRE_EVENT(GCEnd_V1, m_cycleIndex, (uint32_t)max_generation);
+    if (EVENT_ENABLED(GCHeapStats_V2))
+    {
+        uint64_t regularBytes = 0, regularLive = 0, humongousBytes = 0, humongousLive = 0;
+        for (size_t i = 0; i < g_regionCount; i++)
+        {
+            Region* r = &g_regions[i];
+            RegionKind kind = r->kind;
+            if (kind == RegionKind::HumongousStart)
+            {
+                humongousBytes += (uint64_t)(r->top - r->start);
+                humongousLive += r->liveBytes;
+            }
+            else if ((kind != RegionKind::Free) && (kind != RegionKind::HumongousCont))
+            {
+                regularBytes += (uint64_t)(r->top - r->start);
+                regularLive += r->liveBytes;
+            }
+        }
+        FIRE_EVENT(GCHeapStats_V2,
+            (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)0,
+            regularBytes, regularLive, humongousBytes, humongousLive, (uint64_t)0, (uint64_t)0,
+            (uint64_t)0, (uint64_t)0, (uint32_t)0, GCToEEInterface::GetActiveSyncBlockCount(), (uint32_t)0);
+    }
 }
 
 // Runs fn in a pause (the current one if the cycle degenerated).
@@ -2339,9 +2767,10 @@ void Heap::RunPause(TFn fn)
     }
     m_brickEpoch++;
     fn();
-    if (!m_degenerated && VolatileLoad(&m_degenerateRequested))
+    if (!m_degenerated && (VolatileLoad(&m_degenerateRequested) || VolatileLoad(&m_evacOOM)))
     {
-        // Stay suspended: the rest of the cycle runs in this pause.
+        // Stay suspended: the rest of the cycle runs in this pause (after an evacuation out
+        // of memory: a full GC).
         m_degenerated = true;
     }
     if (!m_degenerated)
@@ -2380,6 +2809,15 @@ void Heap::SuspendForPause()
     VolatileStore((int32_t*)&m_gcStarted, (int32_t)1);
     m_pauseStart = GCToOSInterface::QueryPerformanceCounter();
     GCToEEInterface::SuspendEE(SUSPEND_FOR_GC);
+    m_suspendedAt = GCToOSInterface::QueryPerformanceCounter();
+    if (m_startEventPending)
+    {
+        // Like the background GC of the stock GC, a concurrent cycle is a gen2 GC of type
+        // "background", with GCEnd_V1 when the cycle ends.
+        m_startEventPending = false;
+        FIRE_EVENT(GCStart_V2, m_cycleIndex, (uint32_t)max_generation, m_cycleReason,
+            (uint32_t)(VolatileLoad(&m_cycleStw) ? gc_etw_type_ngc : gc_etw_type_bgc));
+    }
     m_inPause = true;
     m_eeSuspended = true;
     m_lastGCStartTime = GetNow();
@@ -2388,7 +2826,7 @@ void Heap::SuspendForPause()
 void Heap::ResumeAfterPause()
 {
     int64_t pauseTicks = GCToOSInterface::QueryPerformanceCounter() - m_pauseStart;
-    VolatileStore(&m_totalPauseDuration, m_totalPauseDuration + pauseTicks * 1000 * 10 / m_qpf); // 100ns units
+    VolatileStore(&m_totalPauseDuration, m_totalPauseDuration + pauseTicks * 10000000 / m_qpf); // 100ns units
     m_lastGCDuration = (size_t)(pauseTicks * 1000 / m_qpf);
     m_pauseCount++;
     int64_t pauseUs = pauseTicks * 1000000 / m_qpf;
@@ -2397,6 +2835,11 @@ void Heap::ResumeAfterPause()
     if (pauseUs > g_stats.maxPauseUs)
     {
         g_stats.maxPauseUs = pauseUs;
+    }
+    if (g_config.trace)
+    {
+        fprintf(stderr, "[shenandoah] cycle %zu: pause %lld us (suspension %lld us)\n", (size_t)m_gcCount + 1,
+            (long long)pauseUs, (long long)((m_suspendedAt - m_pauseStart) * 1000000 / m_qpf));
     }
 
     m_inPause = false;
@@ -2464,6 +2907,8 @@ void Heap::InitMark(bool concurrentMarking)
         if ((kind != RegionKind::Free) && (kind != RegionKind::HumongousCont))
         {
             r->markTams = r->top;
+            r->newObjectsTop = r->top;
+            r->newObjectsScanned = r->top;
             r->liveBytes = 0;
             r->pinnedThisCycle = false;
         }
@@ -2519,7 +2964,77 @@ void Heap::FinalMark()
     Trace("final mark");
     RetireAllocContexts();
 
-    bool concurrentMarking = m_skipNewObjects;
+    CompleteMarking(/* concurrentMarking */ m_skipNewObjects);
+    m_liveAfterLastGC = m_markedBytes;
+    FreeDeadRegions();
+
+    // The marking becomes the complete marking: every object below top is described by it.
+    uint64_t* finished = g_markingBitmap;
+    g_markingBitmap = g_completeBitmap;
+    g_completeBitmap = finished;
+    m_markingActive = false;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        if (r->kind != RegionKind::Free)
+        {
+            r->tams = r->top;
+            r->chunkCount = 0;
+        }
+    }
+
+    ScanContext sc;
+    sc.promotion = FALSE;
+    sc.thread_number = 0;
+    sc.thread_count = 1;
+    GCScan::GcPromotionsGranted(max_generation, max_generation, &sc);
+
+    SelectCollectionSet();
+
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        RegionKind kind = r->kind;
+        if (((kind == RegionKind::Regular) || (kind == RegionKind::Pinned)) && !r->inCset && !r->isEvacRegion &&
+            (r->tams > r->start))
+        {
+            r->needsCoalesce = true;
+        }
+    }
+
+    m_enableFinalization |= m_foundFinalizers;
+
+    // The reference updating needs no write watch: the mutator stores only to-space
+    // references (the load reference barrier resolves every reference it loads, and the
+    // bulk copy barrier the ones it copies, into the heap too).
+    if (m_writeWatchEnabled)
+    {
+        SetWriteWatch(false);
+    }
+
+    if (m_haveCset)
+    {
+        // From now on the load reference barrier evacuates the cset objects it meets; the
+        // roots are evacuated and updated before the mutator resumes.
+        VolatileSet(&g_evacuationInProgress, true);
+        g_gcState |= GC_STATE_HAS_FORWARDED;
+        UpdateRoots(/* countStaleRoots */ false);
+    }
+    else
+    {
+        EndCycle();
+        if (g_config.verify)
+        {
+            VerifyHeap("after marking");
+        }
+    }
+}
+
+// Final mark (and full GC): completes the marking in the marking bitmap: the objects
+// allocated during marking, the dirty pages, the roots, finalization and weak references.
+// m_markingActive stays set (IsPromoted reads the marking bitmap).
+void Heap::CompleteMarking(bool concurrentMarking)
+{
     m_skipNewObjects = false;
     m_markingActive = true;
 
@@ -2579,104 +3094,144 @@ void Heap::FinalMark()
     {
         VerifyMarking();
     }
+}
 
-    m_liveAfterLastGC = m_markedBytes;
-    FreeDeadRegions();
-
-    // The marking becomes the complete marking: every object below top is described by it.
-    uint64_t* finished = g_markingBitmap;
-    g_markingBitmap = g_completeBitmap;
-    g_completeBitmap = finished;
-    m_markingActive = false;
-    for (size_t i = 0; i < g_regionCount; i++)
-    {
-        Region* r = &g_regions[i];
-        if (r->kind != RegionKind::Free)
-        {
-            r->tams = r->top;
-            r->chunkCount = 0;
-        }
-    }
-
-    sc.promotion = FALSE;
-    GCScan::GcPromotionsGranted(max_generation, max_generation, &sc);
-
-    SelectCollectionSet();
-
+// The pause between concurrent marking and the concurrent marking of the new objects: the
+// allocation contexts are retired, so [markTams, top) of every region is parseable, and
+// stays so while the mutator allocates above top.
+void Heap::PrepareNewObjectsScan()
+{
+    Trace("new objects");
+    RetireAllocContexts();
+    m_allocatedAtNewObjectsScan = VolatileLoad(&m_allocatedSinceCycle);
     for (size_t i = 0; i < g_regionCount; i++)
     {
         Region* r = &g_regions[i];
         RegionKind kind = r->kind;
-        if (((kind == RegionKind::Regular) || (kind == RegionKind::Pinned)) && !r->inCset && !r->isEvacRegion &&
-            (r->tams > r->start))
+        if ((kind != RegionKind::Free) && (kind != RegionKind::HumongousCont))
         {
-            r->needsCoalesce = true;
-        }
-    }
-
-    m_enableFinalization |= m_foundFinalizers;
-
-    if (m_haveCset && !m_degenerated)
-    {
-        // Copies of memory with references from the heap to the heap (memmove, clones) carry
-        // from-space references without a load reference barrier, possibly into objects that
-        // the reference updating does not visit (allocated after init update refs) or has
-        // visited already. Those paths always dirty the software write watch: final update
-        // refs fixes the dirty pages.
-        ClearWriteWatchTable();
-        if (!m_writeWatchEnabled)
-        {
-            SetWriteWatch(true);
-        }
-    }
-    else if (m_writeWatchEnabled)
-    {
-        SetWriteWatch(false);
-    }
-
-    if (m_haveCset)
-    {
-        // From now on the load reference barrier evacuates the cset objects it meets; the
-        // roots are evacuated and updated before the mutator resumes.
-        VolatileSet(&g_evacuationInProgress, true);
-        g_gcState |= GC_STATE_HAS_FORWARDED;
-        UpdateRoots(/* countStaleRoots */ false);
-    }
-    else
-    {
-        EndCycle();
-        if (g_config.verify)
-        {
-            VerifyHeap("after marking");
+            r->newObjectsTop = r->top;
         }
     }
 }
 
-// Final mark: marks (and traces) the objects allocated since init mark.
+// Marks and traces the objects of [newObjectsScanned, newObjectsTop) of every region (from
+// markTams in the first round), the work that final mark would otherwise do in its pause
+// for the objects allocated during marking. Each round follows a short pause
+// (PrepareNewObjectsScan); a few rounds shorten what the mutator allocated meanwhile.
+// The mutator may store into the objects: the table byte of a page that holds only
+// objects of the range is cleared before the objects that overlap it are traced (a store
+// the trace misses dirties the page again). The first page of the range may hold older
+// objects, and stays dirty if it is. The dirty pages of [start, newObjectsTop) are
+// rescanned after each round and at final mark. Final mark marks and traces the objects
+// above newObjectsScanned: a region that this phase did not finish (the cycle
+// degenerated) has its objects marked again (no-ops: the marked ones were traced) and
+// traced.
+bool Heap::ConcurrentMarkNewObjects(bool concurrent)
+{
+    if (!concurrent)
+    {
+        // Final mark does it all.
+        return true;
+    }
+    Trace("concurrent new objects");
+    const size_t pageShift = SOFTWARE_WRITE_WATCH_AddressToTableByteIndexShift;
+    const size_t pageSize = (size_t)1 << pageShift;
+    uint8_t* table = SoftwareWriteWatch::GetTable();
+    bool completed = ParallelForRegionsByWorker(/* concurrent */ true, [&](Region* r, size_t& counter, uint32_t worker)
+    {
+        RegionKind kind = KindOf(r);
+        // A region taken since the pause has newObjectsTop == start.
+        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont) ||
+            (r->newObjectsTop <= r->newObjectsScanned))
+        {
+            return true;
+        }
+        uint8_t* nextPage = (uint8_t*)(((size_t)r->newObjectsScanned + pageSize - 1) & ~(pageSize - 1));
+        bool finished = MarkAndTraceNewObjects(r, r->newObjectsScanned, r->newObjectsTop, &m_workerStacks[worker], counter,
+            [&](uint8_t* objectEnd)
+            {
+                if (nextPage < objectEnd)
+                {
+                    do
+                    {
+                        VolatileStore(&table[(size_t)nextPage >> pageShift], (uint8_t)0);
+                        nextPage += pageSize;
+                    } while (nextPage < objectEnd);
+                    MemoryBarrier();
+                }
+                return Checkpoint(counter);
+            });
+        if (!finished)
+        {
+            return false;
+        }
+        Interlocked::ExchangeAdd64(&g_stats.concurrentNewObjectBytes, (int64_t)(r->newObjectsTop - r->newObjectsScanned));
+        r->newObjectsScanned = r->newObjectsTop;
+        return true;
+    });
+    // The objects the traced ones refer to, for the drain (or for final mark).
+    for (uint32_t w = 0; w < m_workers.Count(); w++)
+    {
+        m_workerStacks[w].MoveTo(m_markStack, m_workerStacks[w].Count());
+    }
+    if (!completed || !DrainMarkStack(/* concurrent */ true))
+    {
+        return false;
+    }
+    // Rescan the pages dirtied meanwhile, now with the new objects.
+    return ScanDirtyPages(/* concurrent */ true) && DrainMarkStack(/* concurrent */ true);
+}
+
+// Marks the objects of [from, to) of r (object boundaries, parseable) that are not free
+// objects, and traces those it marked: the objects they refer to are marked and pushed to
+// 'stack' (the objects allocated during marking are skipped while m_skipNewObjects).
+// before(objectEnd) runs before each object is read, and returns false to stop.
+template <typename TBefore>
+bool Heap::MarkAndTraceNewObjects(Region* r, uint8_t* from, uint8_t* to, MarkStack* stack, size_t& counter, TBefore before)
+{
+    uint8_t* end = to + ObjHeaderSize;
+    for (uint8_t* o = from + ObjHeaderSize; o < end; )
+    {
+        if (RawMT(o) == nullptr)
+        {
+            FatalError("Shenandoah GC: heap is not parseable (null MethodTable)");
+        }
+        size_t size = ObjectSize(o);
+        if (!before(o - ObjHeaderSize + size))
+        {
+            return false;
+        }
+        if ((ObjectMT(o) != g_freeObjectMT) && !TestAndSetMarkIn(g_markingBitmap, o))
+        {
+            Interlocked::ExchangeAdd64((int64_t*)&r->liveBytes, (int64_t)size);
+            Interlocked::ExchangeAdd64((int64_t*)&m_markedBytes, (int64_t)size);
+            ScanObject(o, stack);
+        }
+        o += size;
+    }
+    return true;
+}
+
+// Final mark: marks and traces the objects allocated since init mark (above
+// newObjectsScanned, see ConcurrentMarkNewObjects), with the pause workers.
 void Heap::MarkNewObjects()
 {
-    for (size_t i = 0; i < g_regionCount; i++)
+    ParallelForRegionsByWorker(/* concurrent */ false, [&](Region* r, size_t& counter, uint32_t worker)
     {
-        Region* r = &g_regions[i];
         RegionKind kind = r->kind;
-        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont) || (r->top <= r->markTams))
+        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont) || (r->top <= r->newObjectsScanned))
         {
-            continue;
+            return true;
         }
-        uint8_t* end = r->top + ObjHeaderSize;
-        for (uint8_t* o = r->markTams + ObjHeaderSize; o < end; )
-        {
-            if (RawMT(o) == nullptr)
-            {
-                FatalError("Shenandoah GC: heap is not parseable (null MethodTable)");
-            }
-            size_t size = ObjectSize(o);
-            if (ObjectMT(o) != g_freeObjectMT)
-            {
-                MarkObject(o);
-            }
-            o += size;
-        }
+        MarkAndTraceNewObjects(r, r->newObjectsScanned, r->top, &m_workerStacks[worker], counter,
+            [](uint8_t*) { return true; });
+        Interlocked::ExchangeAdd64(&g_stats.finalMarkNewObjectBytes, (int64_t)(r->top - r->newObjectsScanned));
+        return true;
+    });
+    for (uint32_t w = 0; w < m_workers.Count(); w++)
+    {
+        m_workerStacks[w].MoveTo(m_markStack, m_workerStacks[w].Count());
     }
 }
 
@@ -2696,9 +3251,10 @@ bool Heap::ScanDirtyPages(bool concurrent)
         {
             continue;
         }
-        // Only [start, markTams) has marked objects (a humongous object may span the next
-        // regions).
-        uint8_t* limit = r->markTams;
+        // Only [start, markTams) has marked objects, and [markTams, newObjectsTop) once the
+        // objects allocated during marking are marked (a humongous object may span the next
+        // regions). The objects above are traced at final mark.
+        uint8_t* limit = r->newObjectsTop;
         for (uint8_t* page = r->start; page < limit; page += pageSize)
         {
             uint8_t* entry = &table[(size_t)page >> pageShift];
@@ -2738,7 +3294,7 @@ void Heap::ScanDirtyPage(Region* r, uint8_t* pageStart, uint8_t* pageEnd)
             uint8_t* child = VolatileLoadWithoutBarrier(slot);
             if ((child != nullptr) && InHeap(child))
             {
-                MarkObject(child);
+                MarkObject(child, &m_markStack);
             }
         });
     };
@@ -2832,9 +3388,16 @@ void Heap::FreeDeadRegions()
     }
 }
 
-void Heap::MarkObject(uint8_t* o)
+// Marks 'o' and pushes it on 'stack' if it was not marked. Any marking thread.
+void Heap::MarkObject(uint8_t* o, MarkStack* stack)
 {
     Region* r = RegionOf(o);
+    if (m_resolveForwarded && r->inCset && IsForwarded(o))
+    {
+        // Full GC after an evacuation: the copy is the object.
+        o = Forwardee(o);
+        r = RegionOf(o);
+    }
     RegionKind kind = KindOf(r);
     if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont))
     {
@@ -2851,46 +3414,164 @@ void Heap::MarkObject(uint8_t* o)
         return;
     }
     size_t size = ObjectSize(o);
-    r->liveBytes += size;
-    m_markedBytes += size;
-    m_markStack.Push(o);
+    Interlocked::ExchangeAdd64((int64_t*)&r->liveBytes, (int64_t)size);
+    Interlocked::ExchangeAdd64((int64_t*)&m_markedBytes, (int64_t)size);
+    stack->Push(o);
+}
+
+// Marks the objects 'o' refers to (it is marked). Any marking thread.
+void Heap::ScanObject(uint8_t* o, MarkStack* stack)
+{
+    MethodTable* mt = ObjectMT(o);
+    if (mt->ContainsGCPointers())
+    {
+        GCDescEnumerateRefSlots(mt, o, ObjectSize(o), [this, stack](uint8_t** slot)
+        {
+            uint8_t* child = VolatileLoadWithoutBarrier(slot);
+            if ((child != nullptr) && InHeap(child))
+            {
+                if (m_resolveForwarded && RegionOf(child)->inCset && IsForwarded(child))
+                {
+                    // Full GC after an evacuation (in a pause): the slot gets the copy.
+                    child = Forwardee(child);
+                    *slot = child;
+                }
+                MarkObject(child, stack);
+            }
+        });
+    }
+    if (mt->Collectible())
+    {
+        uint8_t* loaderAllocator = GCToEEInterface::GetLoaderAllocatorObjectForGC((Object*)o);
+        if ((loaderAllocator != nullptr) && InHeap(loaderAllocator))
+        {
+            MarkObject(loaderAllocator, stack);
+        }
+    }
 }
 
 // Traces the objects of the mark stack. Concurrent: returns false (leaving the rest on the
-// stack) if the cycle must degenerate.
+// stack) if the cycle must degenerate. With several workers, they take objects from the mark
+// stack (the shared pool) in batches and give some back when it runs empty while they have
+// many; the marking ends when every worker is idle and the pool is empty.
 bool Heap::DrainMarkStack(bool concurrent)
 {
+    uint32_t workers = concurrent ? m_concThreads : m_pauseThreads;
     size_t counter = 0;
     uint8_t* o;
-    while (m_markStack.Pop(&o))
+    // A small amount of work (the common case for the many drains of final mark) stays on
+    // this thread; a large one is handed to the workers.
+    while ((workers <= 1 || m_markStack.Count() < 256) && m_markStack.Pop(&o))
     {
         if (concurrent && !Checkpoint(counter))
         {
             m_markStack.Push(o);
             return false;
         }
-        MethodTable* mt = ObjectMT(o);
-        if (mt->ContainsGCPointers())
+        ScanObject(o, &m_markStack);
+    }
+    if (m_markStack.Count() == 0)
+    {
+        return true;
+    }
+
+    VolatileSet(&m_sharedMarkCount, m_markStack.Count());
+    VolatileSet(&m_activeMarkers, (int32_t)min(workers, m_workers.Count()));
+    VolatileSet(&m_markAborted, (int32_t)0);
+    auto body = [this, concurrent](uint32_t worker) { MarkWorker(worker, concurrent); };
+    m_workers.Run(workers, body);
+    return VolatileLoad(&m_markAborted) == 0;
+}
+
+void Heap::MarkWorker(uint32_t worker, bool concurrent)
+{
+    MarkStack& local = m_workerStacks[worker];
+    size_t counter = 0;
+    while (true)
+    {
+        uint8_t* o;
+        while (local.Pop(&o))
         {
-            GCDescEnumerateRefSlots(mt, o, ObjectSize(o), [this](uint8_t** slot)
+            if (((counter & 0xff) == 0xff) && VolatileLoad(&m_markAborted))
             {
-                uint8_t* child = VolatileLoadWithoutBarrier(slot);
-                if ((child != nullptr) && InHeap(child))
-                {
-                    MarkObject(child);
-                }
-            });
-        }
-        if (mt->Collectible())
-        {
-            uint8_t* loaderAllocator = GCToEEInterface::GetLoaderAllocatorObjectForGC((Object*)o);
-            if ((loaderAllocator != nullptr) && InHeap(loaderAllocator))
+                local.Push(o);
+                ShareMarkWork(local);
+                Interlocked::Decrement(&m_activeMarkers);
+                return;
+            }
+            if (concurrent && !Checkpoint(counter))
             {
-                MarkObject(loaderAllocator);
+                // The cycle degenerates: the rest goes back to the mark stack.
+                local.Push(o);
+                VolatileSet(&m_markAborted, (int32_t)1);
+                ShareMarkWork(local);
+                Interlocked::Decrement(&m_activeMarkers);
+                return;
+            }
+            if (!concurrent)
+            {
+                counter++;
+            }
+            ScanObject(o, &local);
+            if (((counter & 0x3f) == 0) && (local.Count() > 64) && (VolatileLoad(&m_sharedMarkCount) == 0))
+            {
+                ShareMarkWork(local);
             }
         }
+        if (!VolatileLoad(&m_markAborted) && TakeMarkWork(local))
+        {
+            continue;
+        }
+
+        // Idle: done when nobody works and the pool is empty (only a working thread adds
+        // work, and it counts as active until its own stack is empty).
+        Interlocked::Decrement(&m_activeMarkers);
+        for (uint32_t spins = 0; ; spins++)
+        {
+            if (VolatileLoad(&m_markAborted))
+            {
+                return;
+            }
+            if (VolatileLoad(&m_sharedMarkCount) != 0)
+            {
+                Interlocked::Increment(&m_activeMarkers);
+                if (TakeMarkWork(local))
+                {
+                    break;
+                }
+                Interlocked::Decrement(&m_activeMarkers);
+            }
+            else if ((VolatileLoad(&m_activeMarkers) == 0) && (VolatileLoad(&m_sharedMarkCount) == 0))
+            {
+                return;
+            }
+            if ((spins & 0x3f) == 0x3f)
+                GCToOSInterface::YieldThread(0);
+            else
+                YieldProcessor();
+        }
     }
-    return true;
+}
+
+// Gives half of 'local' (all of it once the marking is aborted) to the shared pool.
+void Heap::ShareMarkWork(MarkStack& local)
+{
+    SpinLockHolder holder(&m_markLock);
+    size_t count = VolatileLoad(&m_markAborted) ? local.Count() : local.Count() / 2;
+    local.MoveTo(m_markStack, count);
+    VolatileSet(&m_sharedMarkCount, m_markStack.Count());
+}
+
+bool Heap::TakeMarkWork(MarkStack& local)
+{
+    if (VolatileLoad(&m_sharedMarkCount) == 0)
+    {
+        return false;
+    }
+    SpinLockHolder holder(&m_markLock);
+    size_t taken = m_markStack.MoveTo(local, 64);
+    VolatileSet(&m_sharedMarkCount, m_markStack.Count());
+    return taken != 0;
 }
 
 void Heap::PromoteCallback(Object** ppObject, ScanContext* sc, uint32_t flags)
@@ -2912,7 +3593,7 @@ void Heap::PromoteCallback(Object** ppObject, ScanContext* sc, uint32_t flags)
     {
         RegionOf(o)->pinnedThisCycle = true;
     }
-    g_heap->MarkObject(o);
+    g_heap->MarkObject(o, &g_heap->m_markStack);
 }
 
 void Heap::ScanDependentHandles(ScanContext* sc)
@@ -3016,7 +3697,7 @@ void Heap::SelectCollectionSet()
         SpinLockHolder holder(&m_heapLock);
         while (m_evacReserveCount < needed)
         {
-            Region* r = TakeFreeRegion(RegionKind::Regular, /* forGC */ true);
+            Region* r = TakeFreeRegion(RegionKind::Regular, /* useReserve */ true);
             if (r == nullptr)
             {
                 break;
@@ -3044,11 +3725,26 @@ void Heap::SelectCollectionSet()
     }
     m_haveCset = true;
     g_stats.csetRegions += csetCount;
+    if (g_config.evacOOMStress != 0)
+    {
+        // A different point in every cycle (xorshift of the cycle number).
+        uint64_t x = (uint64_t)m_gcCount * 0x9E3779B97F4A7C15ULL + 1;
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
+        VolatileSet(&m_evacOOMCountdown, (int64_t)(1 + x % g_config.evacOOMStress));
+    }
 }
 
 // Copies a live cset object, or returns the copy another thread made. Called by the
 // collector and by the load reference barrier (any thread, concurrently): the copy that
 // installs its forwarding pointer first wins.
+//
+// Out of memory (the protocol of OpenJDK's ShenandoahEvacOOMHandler): a thread that cannot
+// allocate the copy sets m_evacOOM, which stops every new copy, and waits until the threads
+// that were copying an object have left (each has installed its forwarding pointer or
+// failed). From then on no object can be forwarded any more: the object is either forwarded
+// (use the copy) or stays where it is, and its from-space copy is the object until the full
+// GC that ends the cycle. Without the wait, a thread could use (and write to) the old copy
+// while another one is still installing a copy made before that write.
 uint8_t* Heap::EvacuateObject(uint8_t* o)
 {
     uintptr_t mtWord = VolatileLoad((uintptr_t*)o);
@@ -3060,6 +3756,10 @@ uint8_t* Heap::EvacuateObject(uint8_t* o)
     {
         fprintf(stderr, "[shenandoah] evacuating dead object %p (MT %p)\n", (void*)o, (void*)mtWord);
         FatalError("Shenandoah GC: reference to a dead object of the collection set");
+    }
+    if (!EnterEvacuation())
+    {
+        return ResolveAfterEvacuationOOM(o);
     }
 
     // The size comes from the MethodTable read above and the length (never poisoned):
@@ -3073,6 +3773,17 @@ uint8_t* Heap::EvacuateObject(uint8_t* o)
     size = AlignObject(size);
 
     uint8_t* copy = EvacuationAllocate(size);
+    if (copy == nullptr)
+    {
+        if (Interlocked::Exchange(&m_evacOOM, 1) == 0)
+        {
+            Interlocked::Increment(&g_stats.evacuationOOMs);
+            if (g_config.trace)
+                fprintf(stderr, "[shenandoah] cycle %zu: evacuation out of memory\n", (size_t)m_gcCount + 1);
+        }
+        LeaveEvacuation();
+        return ResolveAfterEvacuationOOM(o);
+    }
     // The header too (hash code, sync block index).
     memcpy(copy - ObjHeaderSize, o - ObjHeaderSize, size);
     *(uintptr_t*)copy = mtWord;
@@ -3089,9 +3800,11 @@ uint8_t* Heap::EvacuateObject(uint8_t* o)
         }
         AtomicClearMark(g_completeBitmap, copy);
         MakeFreeObject(copy - ObjHeaderSize, size);
+        LeaveEvacuation();
         Interlocked::Increment(&g_stats.evacuationRaces);
         return (uint8_t*)(witness & ~(uintptr_t)3);
     }
+    LeaveEvacuation();
 
     Interlocked::ExchangeAdd64(&g_stats.evacuatedBytes, (int64_t)size);
     if (g_config.verify)
@@ -3101,10 +3814,55 @@ uint8_t* Heap::EvacuateObject(uint8_t* o)
     return copy;
 }
 
+// Returns false (without entering) once the evacuation ran out of memory. Interlocked
+// operations on both sides (full barriers): either this thread sees m_evacOOM, or the thread
+// that sets it sees this thread in m_evacThreads and waits for it.
+bool Heap::EnterEvacuation()
+{
+    if (VolatileLoad(&m_evacOOM) != 0)
+    {
+        return false;
+    }
+    Interlocked::Increment(&m_evacThreads);
+    if (VolatileLoad(&m_evacOOM) != 0)
+    {
+        Interlocked::Decrement(&m_evacThreads);
+        return false;
+    }
+    return true;
+}
+
+void Heap::LeaveEvacuation()
+{
+    Interlocked::Decrement(&m_evacThreads);
+}
+
+// After m_evacOOM: waits until no thread is copying an object, then returns the object
+// that stays (forwarded or not, it can no longer change). The threads waited for never wait
+// for a suspension (they copy and install a forwarding pointer), so the wait is short and
+// may happen in cooperative mode.
+uint8_t* Heap::ResolveAfterEvacuationOOM(uint8_t* o)
+{
+    for (uint32_t i = 0; VolatileLoad(&m_evacThreads) != 0; i++)
+    {
+        if ((i & 0xff) == 0xff)
+            GCToOSInterface::YieldThread(0);
+        else
+            YieldProcessor();
+    }
+    uintptr_t mtWord = VolatileLoad((uintptr_t*)o);
+    return ((mtWord & ForwardedBit) != 0) ? (uint8_t*)(mtWord & ~(uintptr_t)3) : o;
+}
+
 // Any thread: allocates 'size' bytes in the evacuation region (bump pointer with a CAS).
 // Returns the object pointer.
 uint8_t* Heap::EvacuationAllocate(size_t size)
 {
+    if ((VolatileLoad(&m_evacOOMCountdown) > 0) && (Interlocked::Decrement(&m_evacOOMCountdown) == 0))
+    {
+        // GCShenEvacOOMStress: as if the regions had run out.
+        return nullptr;
+    }
     while (true)
     {
         Region* r = VolatileLoad(&m_evacRegion);
@@ -3123,7 +3881,12 @@ uint8_t* Heap::EvacuationAllocate(size_t size)
         SpinLockHolder holder(&m_evacLock);
         if (m_evacRegion == r)
         {
-            VolatileSet(&m_evacRegion, TakeEvacuationRegion());
+            Region* next = TakeEvacuationRegion();
+            if (next == nullptr)
+            {
+                return nullptr;
+            }
+            VolatileSet(&m_evacRegion, next);
         }
     }
 }
@@ -3136,10 +3899,10 @@ Region* Heap::TakeEvacuationRegion()
         return m_evacReserve[m_evacReserveUsed++];
     }
     SpinLockHolder holder(&m_heapLock);
-    Region* r = TakeFreeRegion(RegionKind::Regular, /* forGC */ true);
+    Region* r = TakeFreeRegion(RegionKind::Regular, /* useReserve */ true);
     if (r == nullptr)
     {
-        FatalError("Shenandoah GC: out of regions during evacuation");
+        return nullptr;
     }
     r->tams = RegionEnd(r);
     r->isEvacRegion = true;
@@ -3150,30 +3913,30 @@ Region* Heap::TakeEvacuationRegion()
 bool Heap::ConcurrentEvacuate(bool concurrent)
 {
     Trace("concurrent evacuation");
-    size_t counter = 0;
-    for (size_t i = 0; i < g_regionCount; i++)
+    if (VolatileLoad(&m_evacOOM))
     {
-        Region* r = &g_regions[i];
+        return true;
+    }
+    bool completed = ParallelForRegions(concurrent, [&](Region* r, size_t& counter)
+    {
         if (!r->inCset)
         {
-            continue;
+            return true;
         }
         bool aborted = false;
         ForEachMarkedObject(g_completeBitmap, r, [&](uint8_t* o)
         {
-            if (aborted || (concurrent && !Checkpoint(counter)))
+            if (aborted || (concurrent && !Checkpoint(counter)) || VolatileLoad(&m_evacOOM))
             {
                 aborted = true;
                 return;
             }
             EvacuateObject(o);
         });
-        if (aborted)
-        {
-            return false;
-        }
-    }
-    return true;
+        return !aborted;
+    });
+    // Out of memory: the cycle ends with a full GC.
+    return completed || VolatileLoad(&m_evacOOM);
 }
 
 // Replaces the dead objects of [start, tams) with free objects: the types of dead objects
@@ -3198,13 +3961,11 @@ void Heap::CoalesceDeadSpace(Region* r)
 bool Heap::ConcurrentCoalesce(bool concurrent)
 {
     Trace("concurrent coalescing");
-    size_t counter = 0;
-    for (size_t i = 0; i < g_regionCount; i++)
+    return ParallelForRegions(concurrent, [&](Region* r, size_t& counter)
     {
-        Region* r = &g_regions[i];
         if (!r->needsCoalesce)
         {
-            continue;
+            return true;
         }
         if (concurrent && !Checkpoint(counter))
         {
@@ -3212,8 +3973,45 @@ bool Heap::ConcurrentCoalesce(bool concurrent)
         }
         CoalesceDeadSpace(r);
         r->needsCoalesce = false;
-    }
-    return true;
+        return true;
+    });
+}
+
+// Calls fn(r, counter) for every region, on the workers (in a concurrent phase, on the
+// concurrent ones), each region on one worker; counter is the worker's Checkpoint counter.
+// fn returns false to stop every worker (the cycle degenerates): returns false then.
+template <typename TFn>
+bool Heap::ParallelForRegions(bool concurrent, TFn fn)
+{
+    return ParallelForRegionsByWorker(concurrent, [&](Region* r, size_t& counter, uint32_t) { return fn(r, counter); });
+}
+
+// The same, with fn(r, counter, worker) (worker: the index of the worker, for its mark
+// stack).
+template <typename TFn>
+bool Heap::ParallelForRegionsByWorker(bool concurrent, TFn fn)
+{
+    volatile int64_t next = 0;
+    volatile int32_t stopped = 0;
+    auto body = [&](uint32_t worker)
+    {
+        size_t counter = 0;
+        while (VolatileLoad(&stopped) == 0)
+        {
+            size_t i = (size_t)Interlocked::ExchangeAdd64(&next, (int64_t)1);
+            if (i >= g_regionCount)
+            {
+                return;
+            }
+            if (!fn(&g_regions[i], counter, worker))
+            {
+                VolatileSet(&stopped, (int32_t)1);
+                return;
+            }
+        }
+    };
+    m_workers.Run(concurrent ? m_concThreads : m_pauseThreads, body);
+    return VolatileLoad(&stopped) == 0;
 }
 
 //------------------------------------------------------------------------------------------
@@ -3245,6 +4043,7 @@ void Heap::InitUpdateRefs()
 
     // Every live cset object has its copy: the load reference barrier only resolves now.
     VolatileSet(&g_evacuationInProgress, false);
+    VolatileSet(&m_evacOOMCountdown, (int64_t)0);
     m_evacRegion = nullptr;
 
     for (size_t i = 0; i < g_regionCount; i++)
@@ -3286,13 +4085,11 @@ void Heap::InitUpdateRefs()
 bool Heap::ConcurrentUpdateRefs(bool concurrent)
 {
     Trace("concurrent update refs");
-    size_t counter = 0;
-    for (size_t i = 0; i < g_regionCount; i++)
+    return ParallelForRegions(concurrent, [&](Region* r, size_t& counter)
     {
-        Region* r = &g_regions[i];
         if (!r->needsUpdate)
         {
-            continue;
+            return true;
         }
         bool aborted = false;
         ForEachObjectBelow(r, r->updateWatermark, [&](uint8_t* o, size_t size)
@@ -3337,20 +4134,14 @@ bool Heap::ConcurrentUpdateRefs(bool concurrent)
             return false;
         }
         r->needsUpdate = false;
-    }
-    return true;
+        return true;
+    });
 }
 
 void Heap::FinalUpdateRefs()
 {
     Trace("final update refs");
     RetireAllocContexts();
-
-    if (m_writeWatchEnabled)
-    {
-        UpdateDirtyPages();
-        SetWriteWatch(false);
-    }
 
     m_staleRoots = 0;
     UpdateRoots(/* countStaleRoots */ true);
@@ -3385,79 +4176,13 @@ void Heap::EndCycle()
     GCToEEInterface::DiagGCEnd(m_gcCount, max_generation, 0, false);
 }
 
-// Final update refs: updates the references to the cset in the pages written since final
-// mark (see FinalMark), in every region in use. The pause sees every region parseable.
-void Heap::UpdateDirtyPages()
-{
-    const size_t pageShift = SOFTWARE_WRITE_WATCH_AddressToTableByteIndexShift;
-    const size_t pageSize = (size_t)1 << pageShift;
-    uint8_t* table = SoftwareWriteWatch::GetTable();
-    for (size_t i = 0; i < g_regionCount; i++)
-    {
-        Region* r = &g_regions[i];
-        RegionKind kind = r->kind;
-        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont) || r->inCset)
-        {
-            continue;
-        }
-        uint8_t* first = r->start + ObjHeaderSize;
-        uint8_t* end = r->top + ObjHeaderSize;   // past the last object pointer
-        for (uint8_t* page = r->start; page < r->top; page += pageSize)
-        {
-            uint8_t* entry = &table[(size_t)page >> pageShift];
-            if (*entry == 0)
-            {
-                continue;
-            }
-            *entry = 0;
-            g_stats.finalUpdateRefsPages++;
-            uint8_t* pageEnd = page + pageSize;
-            uint8_t* o = (kind == RegionKind::HumongousStart) ? first : FindObjectAtPause(max(page, first));
-            if (o == nullptr)
-            {
-                FatalError("Shenandoah GC: no object at a dirty page");
-            }
-            // The objects whose reference slots may be in the page (slots follow the
-            // MethodTable slot).
-            for (; (o < pageEnd) && (o < end); )
-            {
-                size_t size = ObjectSize(o);
-                MethodTable* mt = ObjectMT(o);
-                if (mt->ContainsGCPointers())
-                {
-                    EnumerateRefSlotsInRange(mt, o, size, page, pageEnd, [](uint8_t** slot)
-                    {
-                        uint8_t* value = *slot;
-                        if (value != nullptr)
-                        {
-                            uint8_t* updated = RelocateAddress(value, false);
-                            if (updated != value)
-                            {
-                                *slot = updated;
-                                g_stats.dirtyPageFixups++;
-                            }
-                        }
-                    });
-                }
-                if (kind == RegionKind::HumongousStart)
-                {
-                    break;
-                }
-                o += size;
-            }
-        }
-    }
-}
-
 // Clears the marking bitmap of the regions in use, and both bitmaps of the free regions
 // (the next cycle's marking starts with a clean bitmap).
 bool Heap::ResetMarkingBitmap(bool concurrent)
 {
     Trace("concurrent reset");
-    size_t counter = 0;
-    for (size_t i = 0; i < g_regionCount; i++)
+    return ParallelForRegions(concurrent, [&](Region* r, size_t& counter)
     {
-        Region* r = &g_regions[i];
         RegionKind kind = KindOf(r);
         if (kind == RegionKind::Free)
         {
@@ -3471,12 +4196,403 @@ bool Heap::ResetMarkingBitmap(bool concurrent)
         {
             ClearRegionBitmap(g_markingBitmap, r);
         }
-        if (concurrent && !Checkpoint(counter))
+        return !concurrent || Checkpoint(counter);
+    });
+}
+
+//------------------------------------------------------------------------------------------
+// Full GC (stop-the-world mark-compact)
+//
+// The last resort when a cycle cannot free enough memory (allocation failures after a
+// regular cycle, an evacuation out of memory), and GC.Collect(compacting: true). Marks the
+// whole heap in one pause and slides the live objects of every Regular region that is not
+// pinned towards the start of the heap, region after region in address order (Lisp 2
+// style): an object never moves to a higher address, so moving the objects in address order
+// never overwrites one that has not moved yet, and no free memory is needed.
+//  1. Marking, as at final mark. After an evacuation that ran out of memory, the roots are
+//     first resolved to the copies, and the marking resolves the heap references it meets
+//     (some objects have a copy, the others stay where they are).
+//  2. Planning: the new address of every live object. The new address of the first live
+//     object of each 512-byte block is stored in the complete bitmap (the 64 bits of that
+//     block, unused until the objects move); the others follow from it and the sizes.
+//  3. Updating every reference (heap and roots) to the new addresses.
+//  4. Moving the objects; the complete bitmap gets their marks at the new addresses.
+//  5. Every region in use ends fully described by the complete bitmap below tams = top (in
+//     the regions that were not compacted the dead objects become free objects).
+//------------------------------------------------------------------------------------------
+
+const size_t BlockShift = 9;   // 512 bytes of heap: one 64-bit word of a bitmap
+
+void Heap::FullCollect(bool standalone)
+{
+    Trace("full gc");
+    g_stats.fullGCs++;
+    m_inFullGC = true;
+    RetireAllocContexts();
+    if (standalone)
+    {
+        VolatileSet(&m_cycleActive, true);
+        VolatileSet(&m_allocatedSinceCycle, (size_t)0);
+        if (g_config.verify)
         {
-            return false;
+            VerifyHeap("before full gc");
+        }
+        GCToEEInterface::DiagGCStart(max_generation, m_inducedCycle);
+        GCToEEInterface::GcStartWork(max_generation, max_generation);
+    }
+
+    // End the evacuation (no thread copies an object during a pause). The roots must refer
+    // to the copies before the marking: the weak references and the finalization queues are
+    // decided by the marks of the objects they refer to.
+    bool forwarded = (g_gcState & GC_STATE_HAS_FORWARDED) != 0;
+    VolatileSet(&g_evacuationInProgress, false);
+    m_evacRegion = nullptr;
+    m_evacReserveCount = 0;
+    m_evacReserveUsed = 0;
+    VolatileSet(&m_evacOOMCountdown, (int64_t)0);
+    if (m_writeWatchEnabled)
+    {
+        // The marking visits every live object: the dirty pages are not needed.
+        SetWriteWatch(false);
+    }
+    if (forwarded)
+    {
+        ResolveForwardedRoots();
+    }
+
+    m_mutatorRegion = nullptr;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        RegionKind kind = r->kind;
+        if (kind == RegionKind::Free)
+        {
+            continue;
+        }
+        if (r->isEvacRegion && (r->top == r->start))
+        {
+            ReleaseUnusedRegion(r);
+            continue;
+        }
+        r->isEvacRegion = false;
+        r->isAllocRegion = (r == m_pinnedRegion);
+        r->needsCoalesce = false;
+        r->needsUpdate = false;
+        if (kind != RegionKind::HumongousCont)
+        {
+            r->markTams = r->top;
+            r->newObjectsTop = r->top;
+            r->newObjectsScanned = r->top;
+            r->liveBytes = 0;
+            // After a final mark, the marking bitmap still has the marks of the previous one.
+            ClearRegionBitmap(g_markingBitmap, r);
         }
     }
-    return true;
+
+    m_markedBytes = 0;
+    m_foundFinalizers = false;
+    m_resolveForwarded = forwarded;
+    CompleteMarking(/* concurrentMarking */ false);
+    m_resolveForwarded = false;
+    m_liveAfterLastGC = m_markedBytes;
+    FreeDeadRegions();
+
+    ScanContext sc;
+    sc.promotion = FALSE;
+    sc.thread_number = 0;
+    sc.thread_count = 1;
+    GCScan::GcPromotionsGranted(max_generation, max_generation, &sc);
+
+    // IsPromoted keeps reading the marking bitmap (old addresses) until the objects moved.
+    PlanCompaction();
+    UpdateReferencesForCompaction();
+    MoveObjects();
+    FinishCompaction();
+    m_markingActive = false;
+
+    g_gcState &= ~(uint32_t)GC_STATE_HAS_FORWARDED;
+    m_haveCset = false;
+    VolatileSet(&m_evacOOM, (int32_t)0);
+    m_enableFinalization |= m_foundFinalizers;
+    m_inFullGC = false;
+    m_brickEpoch++;
+    VolatileSet(&m_fullGCCount, m_fullGCCount + 1);
+
+    EndCycle();
+    if (g_config.verify)
+    {
+        VerifyHeap("after full gc");
+    }
+}
+
+// Full GC after an evacuation: the roots that refer to a forwarded object get its copy.
+void Heap::ResolveForwardedRoots()
+{
+    // RelocateAddress keeps the objects that were not evacuated (m_inFullGC).
+    UpdateRoots(/* countStaleRoots */ false);
+}
+
+void Heap::PlanCompaction()
+{
+    // The compactible regions, and for each region the next compactible one.
+    uint32_t next = UINT32_MAX;
+    for (size_t i = g_regionCount; i-- > 0; )
+    {
+        Region* r = &g_regions[i];
+        r->compactible = (r->kind == RegionKind::Regular) && !r->pinnedThisCycle;
+        r->compactTop = r->start;
+        m_nextCompactible[i] = next;
+        if (r->compactible)
+        {
+            next = (uint32_t)i;
+        }
+    }
+
+    Region* dest = nullptr;
+    uint8_t* cursor = nullptr;   // where the next object (its header) goes
+    size_t lastBlock = SIZE_MAX;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        if (!r->compactible)
+        {
+            continue;
+        }
+        if (dest == nullptr)
+        {
+            dest = r;
+            cursor = r->start;
+        }
+        ForEachMarkedObject(g_markingBitmap, r, [&](uint8_t* o)
+        {
+            size_t size = ObjectSize(o);
+            if (cursor + size > RegionEnd(dest))
+            {
+                // The rest of the region stays unused (objects are smaller than a region,
+                // and the destination never passes the region being planned).
+                dest->compactTop = cursor;
+                dest = &g_regions[m_nextCompactible[dest - g_regions]];
+                cursor = dest->start;
+            }
+            size_t block = (size_t)(o - g_heapStart) >> BlockShift;
+            if (block != lastBlock)
+            {
+                g_completeBitmap[block] = (uint64_t)(uintptr_t)cursor;
+                lastBlock = block;
+            }
+            cursor += size;
+        });
+    }
+    if (dest != nullptr)
+    {
+        dest->compactTop = cursor;
+    }
+}
+
+// Full GC, before the objects move: the new address of a live object.
+uint8_t* Heap::CompactedAddress(uint8_t* o)
+{
+    Region* r = RegionOf(o);
+    if (!r->compactible)
+    {
+        return o;
+    }
+    if (!IsMarkedIn(g_markingBitmap, o))
+    {
+        fprintf(stderr, "[shenandoah] full gc: reference to unmarked %p\n", (void*)o);
+        FatalError("Shenandoah GC: full GC found a reference to a dead object");
+    }
+    // From the first live object of the block, whose new address the plan recorded, follow
+    // the plan: consecutive objects, except that an object that does not fit in the rest of
+    // its destination region goes to the start of the next compactible region.
+    size_t block = (size_t)(o - g_heapStart) >> BlockShift;
+    uint8_t* limit = o + ObjectAlignment;
+    uint8_t* x = FindNextMarked(g_markingBitmap, r, g_heapStart + (block << BlockShift), limit);
+    uint8_t* cursor = (uint8_t*)(uintptr_t)g_completeBitmap[block];
+    while (x != o)
+    {
+        cursor += ObjectSize(x);
+        x = FindNextMarked(g_markingBitmap, r, x + ObjectAlignment, limit);
+        Region* dest = RegionOf(cursor - 1);
+        if (cursor + ObjectSize(x) > RegionEnd(dest))
+        {
+            cursor = g_regions[g_heap->m_nextCompactible[dest - g_regions]].start;
+        }
+    }
+    return cursor + ObjHeaderSize;
+}
+
+// 'p' is an object pointer, or an interior pointer when 'interior'.
+uint8_t* Heap::CompactedAddressOfReference(uint8_t* p, bool interior)
+{
+    if (!InHeap(p) || !RegionOf(p)->compactible)
+    {
+        return p;
+    }
+    uint8_t* o = p;
+    if (interior)
+    {
+        // The object the marking found for it (its layout has not changed since).
+        o = g_heap->FindObjectAtPause(p);
+        if (o == nullptr)
+        {
+            return p;
+        }
+    }
+    return CompactedAddress(o) + (p - o);
+}
+
+void Heap::CompactRelocateCallback(Object** ppObject, ScanContext* sc, uint32_t flags)
+{
+    uint8_t* p = (uint8_t*)*ppObject;
+    if (p == nullptr)
+    {
+        return;
+    }
+    uint8_t* updated = CompactedAddressOfReference(p, (flags & GC_CALL_INTERIOR) != 0);
+    if (updated != p)
+    {
+        *ppObject = (Object*)updated;
+    }
+}
+
+void Heap::UpdateReferencesForCompaction()
+{
+    ParallelForRegions(/* concurrent */ false, [&](Region* r, size_t& counter)
+    {
+        RegionKind kind = r->kind;
+        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont))
+        {
+            return true;
+        }
+        ForEachMarkedObject(g_markingBitmap, r, [](uint8_t* o)
+        {
+            MethodTable* mt = ObjectMT(o);
+            if (!mt->ContainsGCPointers())
+            {
+                return;
+            }
+            GCDescEnumerateRefSlots(mt, o, ObjectSize(o), [](uint8_t** slot)
+            {
+                uint8_t* value = *slot;
+                if ((value != nullptr) && InHeap(value))
+                {
+                    *slot = CompactedAddress(value);
+                }
+            });
+        });
+        return true;
+    });
+
+    ScanContext sc;
+    sc.promotion = FALSE;
+    sc.thread_number = 0;
+    sc.thread_count = 1;
+    GCScan::GcScanRoots(&CompactRelocateCallback, max_generation, max_generation, &sc);
+    // Handles of all kinds, including the sync block cache's weak references.
+    GCScan::GcScanHandles(&CompactRelocateCallback, max_generation, max_generation, &sc);
+    m_finalizeQueue.ForEachRegistered([&](Object** pp) { CompactRelocateCallback(pp, &sc, 0); });
+    m_finalizeQueue.ForEachFinalizable([&](Object** pp) { CompactRelocateCallback(pp, &sc, 0); });
+}
+
+void Heap::MoveObjects()
+{
+    // The complete bitmap of the compacted regions now gets the marks at the new addresses.
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        if (g_regions[i].compactible)
+        {
+            ClearRegionBitmap(g_completeBitmap, &g_regions[i]);
+        }
+    }
+
+    Region* dest = nullptr;
+    uint8_t* cursor = nullptr;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        if (!r->compactible)
+        {
+            continue;
+        }
+        if (dest == nullptr)
+        {
+            dest = r;
+            cursor = r->start;
+        }
+        // The same walk as PlanCompaction. The source of an object is never overwritten
+        // before it moves: everything moved before it ends at or before its new address,
+        // which is at or before its old one.
+        ForEachMarkedObject(g_markingBitmap, r, [&](uint8_t* o)
+        {
+            size_t size = ObjectSize(o);
+            if (cursor + size > RegionEnd(dest))
+            {
+                if (cursor != dest->compactTop)
+                {
+                    FatalError("Shenandoah GC: full GC moved objects differently than planned");
+                }
+                dest = &g_regions[m_nextCompactible[dest - g_regions]];
+                cursor = dest->start;
+            }
+            uint8_t* header = o - ObjHeaderSize;
+            if (cursor != header)
+            {
+                // The header too (hash code, sync block index).
+                memmove(cursor, header, size);
+                g_stats.compactedBytes += size;
+            }
+            AtomicSetMark(g_completeBitmap, cursor + ObjHeaderSize);
+            cursor += size;
+        });
+    }
+    if ((dest != nullptr) && (cursor != dest->compactTop))
+    {
+        FatalError("Shenandoah GC: full GC moved objects differently than planned");
+    }
+}
+
+void Heap::FinishCompaction()
+{
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        RegionKind kind = r->kind;
+        if ((kind == RegionKind::Free) || (kind == RegionKind::HumongousCont))
+        {
+            r->compactible = false;
+            continue;
+        }
+        bool compacted = r->compactible;
+        r->compactible = false;
+        if (compacted)
+        {
+            if (r->compactTop == r->start)
+            {
+                FreeRegion(r);
+                continue;
+            }
+            r->top = r->compactTop;
+            r->liveBytes = (size_t)(r->top - r->start);
+        }
+        else
+        {
+            // Not compacted: the marks become the complete marking, and the dead objects
+            // free objects (their types may be unloaded after this collection).
+            memcpy(RegionBitmap(g_completeBitmap, r), RegionBitmap(g_markingBitmap, r), BitmapWordsPerRegion * sizeof(uint64_t));
+        }
+        r->tams = r->top;
+        r->markTams = r->top;
+        r->newObjectsTop = r->top;
+        r->newObjectsScanned = r->top;
+        r->updateWatermark = r->start;
+        r->chunkCount = 0;
+        r->inCset = false;
+        if (!compacted && (kind != RegionKind::HumongousStart) && (r->top > r->start))
+        {
+            CoalesceDeadSpace(r);
+        }
+    }
 }
 
 // 'p' is an object pointer, or an interior pointer when 'interior'. Returns the address
@@ -3515,6 +4631,11 @@ uint8_t* Heap::ResolveCsetObject(uint8_t* o)
     if (VolatileLoad(&g_evacuationInProgress))
     {
         return g_heap->EvacuateObject(o);
+    }
+    if (g_heap->m_inFullGC)
+    {
+        // Not evacuated (out of memory): the object stays where it is.
+        return o;
     }
     fprintf(stderr, "[shenandoah] reference to unforwarded %p\n", (void*)o);
     FatalError("Shenandoah GC: reference to an unforwarded object of the collection set");

@@ -43,20 +43,28 @@ Fork jest nakładany na oficjalny runtime **tej samej wersji** (10.0.15), więc
 
 `run-smoke.sh` also runs the smoke test on the region-based evacuating GC built from
 `src/coreclr/gc/shenandoah` (copied into the fork overlay and loaded with `DOTNET_GCName`), and on
-the official runtime with `DOTNET_GCPath` pointing at the built library: by default every cycle
-completes in one pause (unless `GCShenConcurrent=1`), so the GC needs no barriers. Knobs (hexadecimal, like every GC setting):
+the official runtime with `DOTNET_GCPath` pointing at the built library. The cycles run concurrently
+with the mutator by default where the runtime negotiates the load reference barrier (the fork); on
+the official runtime, or with `GCShenConcurrent=0`, every cycle completes in one pause and the GC
+needs no barriers. Knobs (hexadecimal, like every GC setting):
 
 | Knob | Meaning |
 |---|---|
 | `DOTNET_GCShenStats=1` | print cycle, evacuation, barrier and pause statistics at exit (stderr) |
 | `DOTNET_GCShenVerify=1` | verify the heap at the start and the end of every cycle and the marking at final mark, poison from-space copies and check them at final update refs |
 | `DOTNET_GCShenAggressive=1` | evacuate every region that has garbage |
-| `DOTNET_GCShenConcurrent=1` | run the cycles concurrently with the mutator on a GC control thread: concurrent marking (software write watch), concurrent evacuation (the load reference barrier evacuates too) and concurrent reference updating (needs the load reference barrier, i.e. the forked runtime; ignored with a message on a runtime that does not negotiate barriers). `GCShenConcurrentWindow=1` is an alias |
+| `DOTNET_GCShenConcurrent=0` | every cycle in a single pause on the thread that needs it. The default (`1`, needs the load reference barrier, i.e. the forked runtime) runs the cycles concurrently with the mutator on a GC control thread: concurrent marking (software write watch), concurrent evacuation (the load reference barrier evacuates too) and concurrent reference updating. An explicit `1` on a runtime that does not negotiate barriers is ignored with a message. `GCShenConcurrentWindow` is an alias |
 | `DOTNET_GCShenInducedConcurrent=1` | `GC.Collect` waits for a concurrent cycle (default: it finishes the running cycle and runs one in a single pause) |
 | `DOTNET_GCShenStwMark=1` | mark in a single pause, evacuate and update references concurrently |
 | `DOTNET_GCShenContinuous=1` | start the next cycle as soon as the previous one ends (stress) |
 | `DOTNET_GCShenPhaseDelayMs=N` | sleep N ms before every concurrent phase and yield often during it (stress: the mutator runs longer in every phase) |
 | `DOTNET_GCShenTrace=1` | log the cycles and their phases (stderr) |
+| `DOTNET_GCShenAdaptive=0` | concurrent mode: start a cycle only when the allocation budget is spent or the free regions run low (default: also when the allocation rate predicts that they will run out before a cycle started now ends) |
+| `DOTNET_GCShenConcNewObjectsMB=N` | concurrent mode: mark the objects allocated during marking concurrently (after a short pause, in up to 4 rounds) when more than N MB were allocated (default 8; `0`: always; a negative value: never, final mark does it) |
+| `DOTNET_GCShenFull=1` | every cycle is a full GC (stop-the-world mark-compact; otherwise only the fallback when allocations fail after a regular cycle or the evacuation runs out of memory, and `GC.Collect` with `compacting`/`Aggressive`/low memory) |
+| `DOTNET_GCShenEvacOOMStress=N` | make the evacuation of every cycle run out of memory after 1 to N copies (pseudo-random; stress for the out-of-memory protocol and the full GC that ends such a cycle) |
+| `DOTNET_GCShenParallelThreads=N` | GC threads in the pauses (default: the number of CPUs, at most 8) |
+| `DOTNET_GCShenConcThreads=N` | GC threads in the concurrent phases (default: a quarter of the pause threads, at least 1) |
 | `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at final update refs (legal in fully interruptible code, informational) |
 
 The `shen-conc*` modes run the concurrent cycles with `GCShenVerify=1`: from-space copies are
@@ -68,3 +76,13 @@ run the failing mode with
 JSON crash report with `addr2line` on `libcoreclr.so.dbg`, or disassemble the managed method with
 `DOTNET_JitDisasm` (an access to a field loaded without a following
 `CORINFO_HELP_LOAD_REF_BARRIER` call is the bug).
+
+### GcBench
+
+`GcBench` (`dotnet build -c Release src/tests/shenandoah/GcBench -o /tmp/gcbench`) keeps a live set of
+small object chains that worker threads replace (and check) all the time, and measures the
+throughput, the stops seen by a probe thread (GC pauses and allocation stalls) and the slowest
+worker operations: `dotnet GcBench.dll [live MB = 256] [seconds = 20] [worker threads = 2] [events]`.
+With `events` an in-process `EventListener` also counts the GC events of the runtime
+(`GCStart_V2`, `GCEnd_V1`, `GCHeapStats_V2`, `GCTriggered`). It exits with 100 when every check
+passed.

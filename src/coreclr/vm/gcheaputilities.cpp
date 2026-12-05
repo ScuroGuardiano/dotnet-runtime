@@ -433,7 +433,7 @@ void LOCALGC_CALLCONV CountingLoadReferenceBarrierBulkCopy(void* dest, const voi
 
 void PrintLoadReferenceBarrierStats()
 {
-    minipal_log_print_error("[GC] load reference barrier slow path calls: %lld, bulk copies to non-heap memory: %lld\n",
+    minipal_log_print_error("[GC] load reference barrier slow path calls: %lld, bulk copies: %lld\n",
         (long long)VolatileLoad(&s_gc_lrb_slow_calls), (long long)VolatileLoad(&s_gc_lrb_bulk_copy_calls));
 }
 

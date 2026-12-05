@@ -328,12 +328,10 @@ FORCEINLINE void InlinedMemmoveGCRefsHelper(void *dest, const void *src, size_t 
     {
         InlinedSetCardsAfterBulkCopyHelper((Object**)dest, len);
     }
-    else
-    {
-        // The copied references may point to forwarded objects: they must not
-        // reach the stack or native memory unresolved.
-        GCHeapUtilities::LoadReferenceBarrierAfterBulkCopy(dest, src, len);
-    }
+
+    // The copied references may point to forwarded objects: they must not reach the
+    // stack, native memory or the heap unresolved.
+    GCHeapUtilities::LoadReferenceBarrierAfterBulkCopy(dest, src, len);
 }
 
 #endif // !_ARRAYNATIVE_INL_

@@ -4,10 +4,14 @@
 // Shenandoah-style region based GC for CoreCLR (libclrgcshen).
 // Design and stages: docs/design/features/shenandoah-gc.md.
 //
-// Concurrent cycle (GCShenConcurrent=1, needs the barriers of the forked runtime):
+// Concurrent cycle (the default; needs the barriers of the forked runtime, GCShenConcurrent=0
+// disables it):
 //   init mark (STW):          markTams = top, scan the roots, enable the software write watch.
 //   concurrent mark:          trace from the roots; rescan the pages the mutator dirtied.
-//   final mark (STW):         trace the objects allocated during marking, the dirty pages and
+//   new objects (STW, short): retire the allocation contexts (the regions are parseable up
+//                             to newObjectsTop), when much was allocated during marking.
+//   concurrent new objects:   mark and trace the objects allocated so far during marking.
+//   final mark (STW):         trace the objects allocated since, the dirty pages and
 //                             the roots again; weak references and finalization; select the
 //                             collection set (cset), evacuate the objects the roots refer to and
 //                             update the roots; the load reference barrier now evacuates too.
@@ -19,7 +23,11 @@
 //                             store to the same field).
 //   final update refs (STW):  update the roots, free the cset.
 //   concurrent reset:         clear the marking bitmap for the next cycle.
-// Without GCShenConcurrent (or without the barriers) the same phases run in a single pause.
+// With GCShenConcurrent=0 (or without the barriers) the same phases run in a single pause.
+//
+// Full GC (stop-the-world mark-compact, see FullCollect): when the evacuation runs out of
+// memory (the cycle ends with it), when allocations still fail after a regular cycle, and
+// for GC.Collect(compacting: true).
 
 #ifndef __SHENHEAP_H__
 #define __SHENHEAP_H__
@@ -85,6 +93,11 @@ struct Region
                                  // bitmap has the marks of [start, tams)
     uint8_t*   markTams;         // top when the marking in progress started: the objects at
                                  // or above it were allocated during marking (implicitly live)
+    uint8_t*   newObjectsTop;    // top at the pause after concurrent marking: the objects of
+                                 // [markTams, newObjectsTop) are marked and traced concurrently,
+                                 // and the dirty pages of [start, newObjectsTop) rescanned
+    uint8_t*   newObjectsScanned; // [markTams, newObjectsScanned) was marked and traced (the
+                                 // region is done); final mark marks the objects above it
     uint8_t*   updateWatermark;  // top at init update refs: [start, updateWatermark) is updated
     size_t     liveBytes;        // bytes of marked objects (marking in progress or last one)
     uint32_t   humongousCount;   // HumongousStart: number of regions of the object
@@ -100,6 +113,8 @@ struct Region
     bool       needsUpdate;      // the references of [start, updateWatermark) still have to
                                  // be updated
     bool       bitmapsDirty;     // free region whose bitmaps may still have marks
+    bool       compactible;      // full GC: the live objects slide (Regular, not pinned)
+    uint8_t*   compactTop;       // full GC: the top of the region after the compaction
 
     // Starts (offsets from start) of the allocation chunks handed out since tams (or
     // earlier), in increasing order. Objects in a chunk are contiguous from its start. Used to

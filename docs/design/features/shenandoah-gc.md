@@ -27,16 +27,18 @@ pauzy nie zależą od rozmiaru heapu. Kluczowe mechanizmy:
 [init-mark STW]  -> skan korzeni (stosy, handle, statyki w handle'ach), włącz write-watch, gc_state=MARKING
  concurrent mark -> trace z mark bitmapą per region, TAMS per region (alokacje po TAMS = żywe)
  concurrent preclean -> ponowny skan stron brudnych wg write-watch (zmniejsza final-mark)
-[final-mark STW] -> skan korzeni + brudnych stron, finalizacja, słabe handle, dependent handles,
+[new-objects STW] (krótka, 0–4 razy) -> wycofanie kontekstów alokacji: regiony parsowalne do top
+ concurrent new-objects -> mark + trace obiektów zaalokowanych w czasie markingu (do tego top)
+[final-mark STW] -> obiekty zaalokowane od ostatniej rundy, korzenie + brudne strony, finalizacja, słabe handle, dependent handles,
                     wybór collection set (cset) z pominięciem regionów z pinami,
                     ewakuacja korzeni, gc_state=EVACUATION|HAS_FORWARDED
  concurrent evac -> wątki GC kopiują żywe obiekty z cset; mutator robi to samo w LRB (wyścig CAS-em)
 [init-update-refs STW] (krótka) -> koniec ewakuacji (LRB tylko rozwiązuje forwarding), update-watermark = top
  concurrent update-refs -> poprawianie pól heapu (CAS F->T) do update-watermark regionu
-[final-update-refs STW] -> strony brudne od final-mark (kopie heap→heap) + korzenie, gc_state=0, zwrot regionów cset
+[final-update-refs STW] -> korzenie, gc_state=0, zwrot regionów cset
 ```
 Degenerated GC (STW dokończenie bieżącego cyklu) i Full GC (STW mark-compact) jako fallback
-przy porażce alokacji/ewakuacji — tak jak w Shenandoah.
+przy porażce alokacji/ewakuacji — tak jak w Shenandoah (etap 6).
 
 ## 2. Bariery — co i gdzie
 
@@ -76,14 +78,18 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 | L11 | ładunki referencji z heapu, które JIT typuje jako `byref` (element tablicy statyk wątkowych w `fgExpandThreadLocalAccessForCall`) | JIT: przy wymaganym LRB ładunek ma typ `TYP_REF` (etap 4) |
 | L7 | kod prekompilowany (ReadyToRun) | **wyłączony** gdy LRB aktywne |
 | L8 | ręcznie pisane stuby asm czytające referencje | audyt linux-x64: brak (etap 2) |
-| L10 | nietypowane kopie masowe heap→stos/native (`Span<T>.CopyTo`, unbox `Nullable<T>`, `CopyValueClass`) | VM `InlinedMemmoveGCRefsHelper` → `GcBarrierRequirements::LoadReferenceBarrierBulkCopy` (GC zna układ obiektu źródłowego) |
+| L10 | nietypowane kopie masowe z heapu (`Span<T>.CopyTo`, unbox `Nullable<T>`, `CopyValueClass`, `Array.Copy`, `MemberwiseClone`) do stosu, pamięci natywnej i heapu | VM `InlinedMemmoveGCRefsHelper` → `GcBarrierRequirements::LoadReferenceBarrierBulkCopy` (GC zna układ obiektu źródłowego; cel w heapie: CAS) |
 | L9 | runtime async (`CORJIT_FLAG_ASYNC`, faza po rationalize) | nieobsługiwane — odrzucane |
 
-Kopie *heap→heap* (memmove z referencjami, `ASSIGN_BYREF` do heapu, `MemberwiseClone`) mogą
-przenieść wskaźnik from-space do innego obiektu. Jest to dopuszczalne: heap może zawierać
-wskaźniki from-space do końca update-refs, a każdy odczyt przejdzie przez LRB. Wyścig z
-concurrent update-refs zamyka final-update-refs: doskanowanie stron brudnych wg write-watch
-(te ścieżki zawsze go aktualizują).
+Kopie *heap→heap* (memmove z referencjami: `Array.Copy`, `MemberwiseClone`, `CopyValueClass`)
+mogłyby przenieść wskaźnik from-space do obiektu, którego concurrent update-refs nie odwiedzi
+(zaalokowanego po init-update-refs) albo już odwiedził. Od etapu 6 bariera kopii masowych (L10)
+obejmuje też cel w heapie, jak arraycopy/clone barrier w OpenJDK: wątek kopiujący zamienia
+sloty from-space celu na to-space CAS-em, zanim dojdzie do safepointu. Mutator zapisuje więc do
+heapu tylko referencje to-space, a update-refs nie potrzebuje write-watch. `ASSIGN_BYREF`
+kopiuje zawsze z lokala, w którym LRB już zadziałało (L5). (Etapy 3–5 dopuszczały wskaźniki
+from-space z takich kopii i doskanowywały strony brudne w final-update-refs, co przy
+intensywnych zapisach zamieniało tę pauzę w skan prawie całego heapu.)
 
 Byrefy (interior pointers): nie mogą leżeć w heapie, więc pochodzą z (a) korzeni — poprawianych
 w pauzach — albo (b) obiektów już po LRB (to-space). Wymagany: wyszukiwacz początku obiektu
@@ -149,7 +155,7 @@ Handle table: reuse `gchandletable.cpp` z istniejącego GC (kompilowane do nasze
 | 3 | `libclrgcshen.so`: regiony, alokacja, pauza 1 (STW mark + ewakuacja cset + korzenie), okno z `HAS_FORWARDED` (mutator przez LRB), pauza 2 (STW update-refs + weryfikacja korzeni) | aplikacje testowe działają na nowym GC |
 | 4 | Audyt C++ VM (L6) + tryb weryfikacyjny: „poison from-space" (MT from-space → trujące MT, każde użycie bez LRB = natychmiastowy crash) | stress z ewakuacją w każdym cyklu |
 | 5 | Współbieżny marking (write-watch), współbieżna ewakuacja, update-refs | pauzy niezależne od heapu na benchmarkach |
-| 6 | Heurystyki (adaptive/static/aggressive/compact), pacing, degenerated/full fallback, ETW/EventPipe | |
+| 6 | Heurystyki (adaptive/static/aggressive/compact), pacing, degenerated/full fallback, wiele wątków GC, ETW/EventPipe, tryb współbieżny domyślny | pomiary GcBench vs klasyczny GC |
 | 7 | Optymalizacje: inline fast-path LRB w JIT, specjalna konwencja wywołania helpera, eliminacja redundantnych LRB, opcjonalnie SATB | |
 
 ## 5. Jak budować i testować (etap 1)
@@ -437,9 +443,167 @@ klasyczny GC jeszcze kompaktuje; porażka alokacji podczas ewakuacji przez GC (w
 i brak wolnych regionów) kończy proces `FatalError`.
 
 
-### Następne kroki (etap 6)
-1. Heurystyki startu cyklu (adaptive: tempo alokacji vs czas cyklu), zamiast stałego budżetu.
-2. Full GC (STW mark-compact) jako ostatni fallback zamiast `FatalError` przy braku regionów
-   w ewakuacji; wiele wątków GC.
-3. Zdarzenia ETW/EventPipe dla faz; tryb współbieżny jako domyślny po pomiarach (koszt: bariery
-   wyłączają ReadyToRun).
+### Etap 6 — ukończony (Full GC, heurystyki, wątki GC, zdarzenia; tryb współbieżny domyślny)
+
+**Full GC (STW mark-compact, `FullCollect`).** Ostatni fallback zamiast `FatalError`. Używany:
+- gdy alokacja zawodzi po zwykłym cyklu (druga i trzecia próba; trzecia może sięgnąć po rezerwę
+  ewakuacji);
+- gdy ewakuacji zabraknie pamięci (cykl kończy się full GC);
+- dla `GC.Collect` z `compacting`, `Aggressive` albo niską pamięcią;
+- w każdym cyklu z `GCShenFull=1`.
+
+Kompaktowanie w stylu Lisp 2, region po regionie w kolejności adresów:
+- Przesuwane są regiony `Regular` bez pinów z tego cyklu. Obiekt nigdy nie trafia pod wyższy
+  adres, a obiekt, który nie mieści się do końca regionu docelowego, przechodzi na początek
+  następnego regionu kompaktowanego.
+- Nowy adres pierwszego żywego obiektu każdego bloku 512 B trafia do słowa bitmapy complete.
+  Pozostałe adresy wylicza się, idąc po oznakowanych obiektach bloku.
+- Fazy: marking (wspólny z final mark), zwolnienie martwych regionów, plan, poprawienie
+  referencji (heap równolegle, korzenie, handle), przesunięcie (`memmove`, marki pod nowymi
+  adresami), domknięcie regionów (`tams = top`, przerwy w nieprzesuwanych regionach → obiekty
+  free).
+
+**Brak pamięci w ewakuacji** (protokół jak `ShenandoahEvacOOMHandler` w OpenJDK):
+- Wątek ewakuujący (GC albo mutator w LRB) jest w zasięgu licznika `m_evacThreads`.
+- Porażka ustawia `m_evacOOM`, wątek opuszcza zasięg i czeka, aż licznik spadnie do zera, po
+  czym zwraca forwardee albo sam obiekt (pełne bariery, schemat Dekkera).
+- Cykl kończy się pauzą z full GC. Przed markingiem rozwiązuje on referencje do obiektów już
+  skopiowanych (korzenie, sloty heapu, `IsPromoted`), a nieskopiowane zostają na miejscu.
+- LRB wywołane przez VM w trakcie full GC (skan stosu → `ObjectFromHandle`) zwraca obiekt bez
+  zmian. Błąd znaleziony przez `GCShenEvacOOMStress` przy rdzeniu w gdb.
+
+**Heurystyka adaptacyjna** (`GCShenAdaptive`, domyślnie włączona). Cykl startuje także wtedy,
+gdy przewidywana alokacja w czasie cyklu przekracza to, co zostało:
+- przewidywana alokacja = max(średnie tempo, tempo od końca poprzedniego cyklu) × średni czas
+  cyklu (średnie ważone 0,7/0,3);
+- to, co zostało = min(reszta budżetu, wolne regiony − rezerwa mutatora);
+- margines: 25% przewidywanej alokacji + 5% budżetu.
+
+**Stalle alokacji.** Mutator czeka na koniec trwającego cyklu tylko wtedy, gdy:
+- wolnych regionów zostało ≤ rezerwa + 1/16 regionów, albo
+- od startu cyklu zaalokował ponad **4 budżety** (`StallBudgetFactor`).
+
+Pierwsza wersja (stall po jednym budżecie) zatrzymywała mutator w prawie każdym cyklu: cykl
+trwa zwykle dłużej, niż mutator potrzebuje na zaalokowanie rozmiaru żywych danych. GcBench
+pokazał wtedy pojedyncze operacje trwające ~600 ms.
+
+**Wątki GC.**
+- Pula wątków jest tworzona przy inicjalizacji (`GCToEEInterface::CreateThread`, wątki
+  nie-zawieszalne). `GCShenParallelThreads` (pauzy, domyślnie min(CPU, 8)), `GCShenConcThreads`
+  (fazy współbieżne, domyślnie ¼ wątków pauz, co najmniej 1).
+- Równoległe są: marking (lokalne stosy wątków, wspólna pula pod lockiem, licznik aktywnych do
+  terminacji), ewakuacja, coalescing, update refs, reset bitmap, znakowanie nowych obiektów oraz
+  poprawianie referencji w full GC. Regiony są rozdzielane atomowym licznikiem
+  (`ParallelForRegions`); marki i `liveBytes` są atomowe.
+
+**Znakowanie obiektów zaalokowanych w czasie markingu poza pauzą** (nowe; GcBench pokazał, że
+final mark to w ~95% właśnie ta praca: przy ~1 GB/s alokacji pauza rosła do 140–190 ms).
+- Gdy w czasie markingu zaalokowano ponad `GCShenConcNewObjectsMB` (domyślnie 8 MB), po
+  concurrent mark idzie krótka pauza (~50–100 µs: wycofanie kontekstów alokacji, `newObjectsTop
+  = top`).
+- Potem współbieżnie, równolegle: mark i trace obiektów `[newObjectsScanned, newObjectsTop)`.
+  Bajt write-watch strony zawierającej wyłącznie takie obiekty jest czyszczony przed trace'em
+  obiektów, które na nią zachodzą (zapis, którego trace nie zobaczy, ponownie brudzi stronę).
+  Pierwsza strona zakresu (wspólna ze starszymi obiektami) nie jest czyszczona.
+- Strony brudne są potem doskanowywane w zakresie `[start, newObjectsTop)`, jeszcze
+  współbieżnie i ponownie w final mark.
+- Do 4 rund (każda z pauzą). Final mark znakuje już tylko obiekty powyżej `newObjectsScanned`,
+  także równolegle. Region niedokończony przez degenerację jest w final mark przechodzony
+  ponownie: znakowanie oznakowanych to no-op, a ich trace już się odbył.
+
+**Update refs bez write-watch.** Bariera kopii masowych obejmuje także cel w heapie (§2.2, L10):
+wątek kopiujący poprawia sloty from-space celu CAS-em. Zniknęły więc:
+- doskanowywanie stron brudnych w final update refs,
+- write-watch od final mark do końca cyklu.
+
+Wcześniej pauza final update refs przy intensywnych zapisach skanowała setki tysięcy stron.
+Preclean stron dla update refs, który też wypróbowałam, nie nadążał za mutatorem, który
+nie czekał już na stalle.
+
+**Zdarzenia (ETW/EventPipe)** przez `IGCToCLREventSink`, jak w klasycznym GC:
+- `GCTriggered(reason)` na starcie cyklu;
+- `GCStart_V2(index, depth 2, reason, type)` w pierwszej pauzie cyklu: typ `BGC` dla cyklu
+  współbieżnego, `NGC` dla STW;
+- `GCEnd_V1` i `GCHeapStats_V2` na końcu cyklu (gen2 = regiony zwykłe, LOH = humongous,
+  „promoted” = bajty znalezione żywe przez marking);
+- `GCSuspendEE`/`GCRestartEE` emituje VM.
+
+Powody: `alloc_soh` (budżet, wątek kontrolny), `induced`, `induced_compacting`, `lowmemory`,
+`oos_soh` (porażka alokacji). Sprawdzone `EventListener`em w GcBench (`events`), zgodnie
+z klasycznym GC.
+
+**Tryb współbieżny domyślny** tam, gdzie runtime negocjuje LRB (fork). `GCShenConcurrent=0`
+wyłącza go. Na oficjalnym runtime każdy cykl jest w jednej pauzie, a komunikat pojawia się
+tylko przy jawnym `GCShenConcurrent=1`.
+
+Poprawka: `GC.GetTotalPauseDuration()` zwracało czas w jednostkach 0,1 ms zamiast 100 ns
+(1 ms zamiast ~600 ms).
+
+Nowe knoby: `GCShenFull`, `GCShenEvacOOMStress`, `GCShenAdaptive`, `GCShenParallelThreads`,
+`GCShenConcThreads`, `GCShenConcNewObjectsMB`. Nowe tryby `run-smoke.sh`:
+- `shen-default`, `shen-official-default`;
+- `shen-conc-new-objects` i `shen-conc-threads` (rundy nowych obiektów w każdym cyklu, 4 wątki);
+- `shen-full`, `shen-full-threads`;
+- `shen-pressure-full`, `shen-conc-pressure-full` (64 MB limitu);
+- `shen-conc-evac-oom`, `shen-conc-evac-oom-threads`.
+
+**Pomiary** (`GcBench`, 15 s, 2 wątki robocze, 4 vCPU, 16 GB RAM, bez limitu heapu; „stopy” =
+przerwy ≥ 1 ms widziane przez wątek-sondę, czyli pauzy i stalle; klasyczny GC = oficjalny 10.0.15
+z domyślną konfiguracją workstation):
+
+| Żywe dane | GC | przepustowość (tys. op/s) | alokacja (MB/s) | suma stopów | max stop | najdłuższa operacja |
+|---|---|---|---|---|---|---|
+| 64 MB | klasyczny | 590 | 813 | 9505 ms | 127 ms | 127 ms |
+| 64 MB | Shenandoah STW (`GCShenConcurrent=0`) | 372 | 523 | 12222 ms | 112 ms | 112 ms |
+| 64 MB | Shenandoah (domyślnie) | 1655 | 2324 | 987 ms | 37 ms | 37 ms |
+| 256 MB | klasyczny | 291 | 401 | 9431 ms | 221 ms | 221 ms |
+| 256 MB | Shenandoah STW | 344 | 483 | 11776 ms | 453 ms | 453 ms |
+| 256 MB | Shenandoah | 1363 | 1913 | 682 ms | 62 ms | 62 ms |
+| 1024 MB | klasyczny | 265 | 365 | 8664 ms | 289 ms | 290 ms |
+| 1024 MB | Shenandoah STW | 327 | 459 | 10247 ms | 1847 ms | 1847 ms |
+| 1024 MB | Shenandoah | 985 | 1383 | 403 ms | 91 ms | 846 ms (2 stalle) |
+
+Wkład znakowania nowych obiektów poza pauzą (`GCShenConcNewObjectsMB=-1` wyłącza): 256 MB —
+max stop 145 → 62 ms, suma 2326 → 682 ms, przepustowość 1050 → 1363 tys. op/s; 1024 MB — max
+stop 448 → 91 ms. `GCShenAdaptive=0` daje przy tym stałym obciążeniu wyniki w granicach szumu
+(cykle i tak idą jeden za drugim). Przed usunięciem write-watch z update refs i zmianą stalli
+(256 MB): max stop 189 ms, suma 3,8 s, 40 stalli, przepustowość 528 tys. op/s.
+
+Uwaga do interpretacji: GcBench to celowo najgorszy przypadek dla GC generacyjnego (losowe
+podmiany referencji w dużej, starej tablicy: wiele referencji stare → młode, a każdy obiekt żyje
+długo). Klasyczny GC spędza w nim ~60% czasu w pauzach. To nie jest ogólne porównanie
+wydajności. Pokazuje natomiast, że pauzy Shenandoah nie rosną proporcjonalnie do heapu, w
+przeciwieństwie do STW: 37/62/91 ms wobec 112/453/1847 ms.
+
+Wyniki testów:
+- `run-smoke.sh`: **wszystkie tryby zielone**, z checked JIT, wynik identyczny z oficjalnym runtime.
+- Tryby współbieżne z weryfikacją w każdym cyklu, na przebieg:
+  - ~300 tys. kopii masowych, ~330 tys. referencji poprawionych barierą kopii do heapu;
+  - `shen-conc-evac-oom` ~1500 cykli, z czego ~230 kończy full GC po braku pamięci w ewakuacji;
+  - `shen-conc-pressure-full` ~11 tys. cykli przy 64 MB limitu;
+  - `checked-jit-conc-verify`/`-stress` 3300–4200 cykli.
+- Pierwsze uruchomienie pełnego smoke dało dwa fałszywe alarmy w trybach z checked JIT
+  (`NullReferenceException` przy statykach wątkowych). Przyczyną był nieaktualny `libclrjit.so`
+  w `artifacts/bin/coreclr/linux.x64.Checked`, zbudowany przed poprawką L11 z etapu 4. Etap 5
+  testował JIT z `artifacts/obj/coreclr/linux.x64.Checked/jit`. Ten sam błąd wystąpił z GC
+  i libcoreclr z etapu 5; po instalacji aktualnego JIT oba tryby przechodzą.
+
+Ograniczenia:
+- Final mark nadal rośnie z tempem alokacji (ogon po ostatniej rundzie: ~90 ms przy 1 GB żywych
+  i ~1,4 GB/s alokacji).
+- Przy 1 GB żywych cykl trwa dłużej, niż mutator potrzebuje na 4 budżety: zdarzają się stalle
+  (~0,8 s). Brak pacingu proporcjonalnego (OpenJDK `ShenandoahPacer`): mutator albo nie czeka,
+  albo czeka do końca cyklu.
+- W full GC plan i przesuwanie obiektów są jednowątkowe (marking i poprawianie referencji w
+  heapie są równoległe). Full GC nie kompaktuje regionów humongous, POH ani regionów z pinami.
+- Brak `GCGlobalHeapHistory`/`GCPerHeapHistory`. `GCHeapStats_V2` nie liczy finalizacji, pinów
+  ani handle'i.
+
+
+### Następne kroki (etap 7)
+1. Pacing alokacji proporcjonalny do postępu cyklu (zamiast stalli do końca cyklu); równoległy
+   full GC.
+2. Optymalizacje barier: inline fast-path LRB w JIT, specjalna konwencja wywołania helpera,
+   eliminacja redundantnych LRB.
+3. Krótszy final mark przy dużym tempie alokacji (np. SATB albo zapisywanie nowych wartości
+   zamiast brudzenia stron).

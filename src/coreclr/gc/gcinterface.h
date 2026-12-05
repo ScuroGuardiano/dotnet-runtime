@@ -1225,14 +1225,16 @@ struct GcBarrierRequirements
 
     // Out: load reference barrier for bulk copies. Called after 'len' bytes were copied
     // with a GC-safe (pointer-atomic) copy from 'src', an interior pointer into a live
-    // object in the GC heap ([g_lowest_address, g_highest_address)), to 'dest', memory
-    // outside of the GC heap (the stack or native memory), whenever
-    // (*GcState & GC_STATE_HAS_FORWARDED) != 0. The caller does not know which of the
-    // copied words are object references (the copy is untyped, e.g. Span<T>.CopyTo or
-    // unboxing a Nullable<T>), so the GC finds the object that contains 'src' and
-    // applies the load reference barrier to the words of 'dest' that correspond to its
-    // object reference slots. Must be callable concurrently with allocation on other
-    // threads. Same restrictions as LoadReferenceBarrierSlow.
+    // object in the GC heap ([g_lowest_address, g_highest_address)), to 'dest' (the stack,
+    // native memory, or the GC heap: Array.Copy, MemberwiseClone), whenever
+    // (*GcState & GC_STATE_HAS_FORWARDED) != 0, before the copying thread can reach a GC
+    // safe point. The caller does not know which of the copied words are object references
+    // (the copy is untyped, e.g. Span<T>.CopyTo or unboxing a Nullable<T>), so the GC finds
+    // the object that contains 'src' and applies the load reference barrier to the words of
+    // 'dest' that correspond to its object reference slots (with a compare-and-swap when
+    // 'dest' is in the GC heap: other threads may store to it meanwhile). Must be callable
+    // concurrently with allocation on other threads. Same restrictions as
+    // LoadReferenceBarrierSlow.
     void (LOCALGC_CALLCONV *LoadReferenceBarrierBulkCopy)(void* dest, const void* src, size_t len);
 };
 

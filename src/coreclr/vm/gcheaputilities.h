@@ -358,16 +358,16 @@ public:
 
     // The load reference barrier for an untyped GC-safe bulk copy (see
     // GcBarrierRequirements::LoadReferenceBarrierBulkCopy). Must be called after
-    // every copy of memory that may contain object references from the GC heap to
-    // memory outside of it. Copies into the heap need no barrier: the heap may contain
-    // references to forwarded objects, the GC fixes them up.
+    // every copy of memory that may contain object references from the GC heap,
+    // before the thread can reach a GC safe point. Copies into the heap need it too:
+    // the GC updates the references to forwarded objects only in the objects that
+    // existed when its reference updating started, once.
     inline static void LoadReferenceBarrierAfterBulkCopy(void* dest, const void* src, size_t len)
     {
         LIMITED_METHOD_CONTRACT;
 
         if ((g_gc_lrb_slow != nullptr) &&
             ((*g_gc_lrb_state & GC_STATE_HAS_FORWARDED) != 0) &&
-            ((uint8_t*)dest < g_lowest_address || (uint8_t*)dest >= g_highest_address) &&
             ((uint8_t*)src >= g_lowest_address && (uint8_t*)src < g_highest_address))
         {
             g_gc_lrb_bulk_copy(dest, src, len);
