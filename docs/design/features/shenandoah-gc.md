@@ -576,7 +576,7 @@ wydajności. Pokazuje natomiast, że pauzy Shenandoah nie rosną proporcjonalnie
 przeciwieństwie do STW: 37/62/91 ms wobec 112/453/1847 ms.
 
 Wyniki testów:
-- `run-smoke.sh`: **wszystkie tryby zielone**, z checked JIT, wynik identyczny z oficjalnym runtime.
+- `run-smoke.sh`: **wszystkie 49 trybów zielone**, z checked JIT, wynik identyczny z oficjalnym runtime.
 - Tryby współbieżne z weryfikacją w każdym cyklu, na przebieg:
   - ~300 tys. kopii masowych, ~330 tys. referencji poprawionych barierą kopii do heapu;
   - `shen-conc-evac-oom` ~1500 cykli, z czego ~230 kończy full GC po braku pamięci w ewakuacji;
