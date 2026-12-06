@@ -1230,6 +1230,7 @@ private:
     // filled the heap (otherwise every region could end up partly live and none evacuable).
     volatile size_t m_mutatorReserve = 0;
     volatile size_t m_triggerFreeRegions = 0;             // concurrent mode: start a cycle at this many free regions
+    volatile size_t m_lastCycleFreedRegions = SIZE_MAX;  // regions the last cycle freed
     volatile size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
     uint32_t* m_csetCandidates = nullptr;
     uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
@@ -3072,16 +3073,24 @@ void Heap::CheckBudget()
     // reserve: wait for the cycle to end (the cycle itself never waits for the mutator to
     // allocate). One budget is not enough: a cycle commonly lasts longer than it takes to
     // allocate the size of the live data, and the mutator would then wait for most cycles.
+    // A stall for the free regions only when cycles free regions: when the last one freed
+    // almost none (the garbage is in regions that cannot be evacuated, e.g. with pinned
+    // objects), waiting for the running one would only slow the mutator down to a crawl;
+    // the mutator then allocates down to the reserve, and the allocation failure runs a
+    // full GC (or ends in OutOfMemoryException).
     bool overspent = VolatileLoad(&m_allocatedSinceCycle) / StallBudgetFactor >= m_budget;
-    if (!overspent && (FreeRegionCount() > m_stallFreeRegions))
+    bool lowOnRegionsForStall = (FreeRegionCount() <= m_stallFreeRegions) &&
+                                (VolatileLoad(&m_lastCycleFreedRegions) >= max((size_t)2, m_maxRegions / 256));
+    if (!overspent && !lowOnRegionsForStall)
     {
         return;
     }
     Interlocked::Increment(&g_stats.allocationStalls);
     if (g_config.trace)
     {
-        fprintf(stderr, "[shenandoah] cycle %zu: allocation stall (%zu MB allocated, budget %zu MB, %zu free regions)\n",
-            (size_t)m_gcCount + 1, (size_t)(VolatileLoad(&m_allocatedSinceCycle) >> 20), m_budget >> 20, FreeRegionCount());
+        fprintf(stderr, "[shenandoah] cycle %zu: allocation stall (%zu MB allocated, budget %zu MB, %zu free regions, %zu MB live at the last marking)\n",
+            (size_t)m_gcCount + 1, (size_t)(VolatileLoad(&m_allocatedSinceCycle) >> 20), m_budget >> 20, FreeRegionCount(),
+            (size_t)(m_liveAfterLastGC >> 20));
     }
     WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
 }
@@ -3408,6 +3417,7 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     m_inducedCycle = induced;
     m_haveCset = false;
     g_stats.cycles++;
+    int64_t freedAtStart = VolatileLoad(&g_stats.freedRegions);
     if (!stw)
     {
         g_stats.concurrentCycles++;
@@ -3489,6 +3499,7 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     m_uncommitServed = m_cycleUncommitRequests;
     UncommitFreeRegions(uncommitAll);
     RecordGCInfo(/* concurrent */ !stw);
+    VolatileSet(&m_lastCycleFreedRegions, (size_t)(VolatileLoad(&g_stats.freedRegions) - freedAtStart));
     VolatileSet(&m_cycleActive, false);
     Trace("end");
 }

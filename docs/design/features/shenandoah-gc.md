@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–7 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–8 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` przechodzą poza ograniczeniami środowiska i braku generacji), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -156,10 +156,12 @@ go nie używa (osobna bitmapa), ale `GetGCSafeMethodTable` maskuje oba bity.
 Przy pauzach: dla byrefów/pinned locali wyszukiwanie początku obiektu przez skan regionu od
 startu (heap jest parsowalny po `fix_allocation_contexts`) z cache „brick" budowanym leniwie.
 Regiony z obiektami przypiętymi (pinned locals, pinned handles, POH) nigdy nie trafiają do cset.
+Full GC kompaktuje je w obrębie regionu: obiekty przesuwają się wokół przypiętych (etap 8).
 
 ### 3.5 Interfejs `IGCHeap`
 Pełna implementacja wymagana przez EE (alokacja, `GarbageCollect`, finalizacja, `IsPromoted`,
-frozen segments, `GetGeneration` (zawsze 0 lub 2), statystyki, `DiagWalkHeap`, no-GC region → NYI z `E_NOTIMPL`).
+frozen segments, `GetGeneration` (zawsze 0 lub 2), statystyki, `DiagWalkHeap`; od etapu 8 także no GC
+region, latency modes, `RefreshMemoryLimit`, `GetGCMemoryInfo` per rodzaj GC i uncommit).
 Handle table: reuse `gchandletable.cpp` z istniejącego GC (kompilowane do naszej biblioteki).
 
 ## 4. Etapy
@@ -732,10 +734,78 @@ Wyniki testów:
 Ograniczenia:
 - Fast path tylko na linux-x64 (inne architektury wołają helper C++ dla każdego loadu).
 - Final mark nadal rośnie z tempem alokacji (SATB odłożone).
-- Full GC nie kompaktuje regionów humongous, POH ani regionów z pinami.
+- Full GC nie kompaktuje regionów humongous, POH ani regionów z pinami (regiony z pinami: etap 8).
+
+### Etap 8 — oficjalne testy `src/tests/GC` (linux-x64)
+
+**Harness** (`src/tests/shenandoah/runtime-tests`, opis w README).
+- Drzewo testów buduje Arcade z feedów dnceng, a te są tu niedostępne. Harness buduje
+  oryginalne `.csproj`/`.ilproj` zwykłym SDK .NET 10 z nuget.org. Własne
+  `Directory.Build.props/targets` podstawia przez `DirectoryBuildPropsPath`/`DirectoryBuildTargetsPath`:
+  - xunit z nuget.org;
+  - `CoreCLRTestLibrary` w każdym teście;
+  - runner refleksyjny metod `[Fact]` dla testów bez `Main`.
+- Właściwości `CLRTest*` i warunki linux-x64/CoreCLR ewaluuje MSBuild (cel `ShenDescribe`).
+- Wykluczenia `issues.targets` ewaluuje `issues-excludes.pl`.
+- Merged runnery są pomijane: każdy test działa we własnym procesie, po 2 naraz.
+
+**Błędy znalezione przez testy i naprawione:**
+
+| Test | Przyczyna | Poprawka |
+|---|---|---|
+| `API/GC/GetGCMemoryInfo` | każdy rodzaj GC zwracał ten sam rekord | osobne rekordy ostatniego cyklu STW (`full_blocking`) i współbieżnego (`background`); `ephemeral` zawsze pusty (brak generacji) |
+| `API/GC/Collect_Aggressive*` | pamięć nigdy nie wracała do OS | uncommit wolnych regionów: po `GCShenUncommitDelayMs` (domyślnie 5 s, wątek kontrolny budzi się co sekundę) i wszystkich na końcu cyklu `Aggressive`/low memory; ponowny commit daje wyzerowane strony (`mmap`), więc `everUsed=false` |
+| `API/GCSettings/InputValidation` | `LatencyMode` ignorowany | tryby jak w stock workstation: `LowLatency` przyjmowany, `SustainedLowLatency` tylko w trybie współbieżnym, domyślnie `Batch` bez współbieżności; `Batch` wykonuje cykle w jednej pauzie |
+| `API/NoGCRegion/*` | brak no GC region | budżety SOH/LOH jak w stock (+5%, nieznany LOH = oba po całości); wymaga wolnych regionów na SOH + 2×LOH (fragmentacja humongous); dowolny cykl kończy region (`induced`/`alloc_exceeded`); callback wstrzymuje część budżetów i trafia na wątek finalizera (`GetExtraWorkForFinalization`) |
+| `API/Refresh/Refresh` | `RefreshMemoryLimit` był stubem | limity liczone jak w stock: `GCHeapHardLimit`, sumy per object heap, procenty, 75% pamięci kontenera; zmiana między cyklami (`RunWhenNoCycle`), limit poniżej zacommitowanej pamięci odrzucany |
+| `Features/LOHCompaction/lohpin` | regiony z pinami nigdy nie kompaktowane | full GC przesuwa obiekty regionu z pinami w obrębie regionu, wokół przypiętych (lista pinów z korzeni pauzy, posortowana; luka przed pinem = martwe obiekty zakresu, więc 0 albo ≥ min. obiekt); `CompactOnce` robi z następnego blokującego `GC.Collect` full GC |
+| `API/GC/GetTotalPauseDuration` | zaokrąglenia µs×10 vs ticki | pauzy cyklu w jednostkach 100 ns, tych samych co suma |
+| `Scenarios/GCSimulator_270` (40% danych przypiętych) | prawie każdy region miał pin, cykle nic nie zwalniały, a każdy chunk czekał na koniec cyklu (livelock) | stall przy niskiej liczbie wolnych regionów tylko wtedy, gdy ostatni cykl zwolnił ≥ max(2, regiony/256); inaczej alokacja schodzi do rezerwy i niepowodzenie alokacji uruchamia full GC; livelock znika, ale test pozostaje niedeterministyczny (²) |
+| (zawieszenia 2,9 s) | pętla dużych alokacji bez safepointu | slow path alokacji przepuszcza oczekujące zawieszenie (jak `WaitLongerNoInstru` w stock) |
+
+**Wyniki** (fork, 2 testy naraz; `verify` = `GCShenVerify=1 GCShenContinuous=1`):
+
+| Zestaw | stock GC | Shenandoah | STW (`GCShenConcurrent=0`) | verify |
+|---|---|---|---|---|
+| priorytet 0 (105 uruchamianych) | 105 | 105 | 105 | 104¹ |
+| priorytet 0+1 bez GCSimulatora (175) | 175 | 175 | 175 | 175¹ |
+| GCSimulator, co 10. konfiguracja (43), 1 test naraz | 43 | 42² | – | – |
+
+² `GCSimulator_270` (40% danych przypiętych) przechodzi w 1 z 3 przebiegów (14–27 s). Po full GC
+żywe dane mają 6,5 GB, a wolne zostają tylko 152 regiony z 2576: piny rozsiane po regionach nie
+pozwalają zwolnić całych regionów, a luk przed pinami alokator nie używa (stock je wykorzystuje
+przez free listy).
+
+Druga próbka (co 5. konfiguracja, 47 uruchomionych): 43 przechodzą, a 4 przekraczają 300 s.
+Dwie z nich (45 i 275) kończą się na stock `OutOfMemoryException`, dwie pozostałe (285 i 295)
+opisuje „Ograniczenia" poniżej.
+
+¹ Testy zakładające brak innych GC (`GCHandleCollector/Usage`, `GetTotalPauseDuration`)
+przechodzą lub nie w zależności od tego, kiedy trafi cykl trybu ciągłego. To oczekiwane.
+
+Ograniczenia:
+- Konfiguracje GCSimulatora potrzebują wielu GB. Przy 2 równoległych testach i limicie cgroup
+  14 GB OOM-killer zabija także stock GC. Przykład: `GCSimulator_257`, gdzie stock rzuca
+  `OutOfMemoryException` przy ~10 GB.
+- Brak generacji ma swoją cenę. Konfiguracje 285 i 295 (`-lt 3/4 -f`, ok. 9 GB żywych danych przy
+  limicie 10,3 GB, czyli 75% cgroup, tym samym co w stock) przekraczają 300 s, a stock kończy je w
+  35–45 s. Każdy cykl Shenandoah musi oznaczyć całe 9 GB, żeby odzyskać najwyżej ok. 1 GB; stock
+  zbiera krótkożyjące dane tanio w gen0. W trybie STW 55 s z 60 s to pauzy.
+- Przy zapełnionej stercie Shenandoah nie rzuca szybko `OutOfMemoryException`: kolejne full GC
+  zwalniają po trochę, więc alokacje się udają. Tam, gdzie stock kończy się OOM (45, 257, 275),
+  Shenandoah wpada w timeout.
+- Cały GC działa jako generacja 2. `CollectionCount(0/1)` liczy cykle tak jak `CollectionCount(2)`,
+  a `ephemeral` w `GetGCMemoryInfo` jest pusty.
 
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
 2. Fast path LRB na arm64 i Windows x64.
 3. Kompaktowanie regionów humongous w full GC; `GCGlobalHeapHistory`/`GCPerHeapHistory`.
+4. Alokacja w lukach regionów z pinami (po full GC i między cyklami): bez niej dużo pinów
+   rozsianych po stercie ją fragmentuje (`GCSimulator_270`).
+5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
+   blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
+6. Szybki `OutOfMemoryException`, gdy kolejne full GC prawie nic nie zwalniają (odpowiednik
+   „GC overhead limit"), zamiast młócenia do timeoutu.
+7. Kolejne katalogi `src/tests` (baseservices, wybrane JIT) przez `runtime-tests`.
