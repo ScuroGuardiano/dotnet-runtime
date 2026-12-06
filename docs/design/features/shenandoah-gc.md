@@ -851,26 +851,36 @@ stock 175, Shenandoah 175, STW 175, verify 174 z 175 (`GCHandleCollector/Usage`,
 
 **Limit narzutu GC (szybki `OutOfMemoryException`)**, wzorowany na OpenJDK
 (`ShenandoahNoProgressThreshold=5`, `ShenandoahCriticalFreeThreshold=1`; `shenandoah_globals.hpp`,
-`ShenandoahHeap::allocate_memory`):
-- Full GC „nie robi postępu", jeśli po nim ponad rezerwą ewakuacji zostaje mniej niż
-  `GCShenCriticalFreePercent` (1%) sterty. Jak w OpenJDK liczy się tylko wolne miejsce po cyklu:
-  full GC, który coś zwolnił, ale zostawił mniej, też nie robi postępu.
-- Każdy cykl, który zostawia tyle miejsca, zeruje licznik.
-- Po `GCShenNoProgressThreshold` (5) takich full GC z rzędu nieudana alokacja od razu kończy się
-  `OutOfMemoryException`, bez kolejnego GC.
+`ShenandoahHeap::allocate_memory`, `ShenandoahMetricsSnapshot::is_good_progress`):
+- Cykl robi postęp, jeśli ponad rezerwą ewakuacji zostawia co najmniej `GCShenCriticalFreePercent`
+  (1%) sterty w wolnych regionach. Taki cykl zeruje licznik.
+- Full GC, który tyle nie zostawił, i tak robi postęp, jeśli od poprzedniego full GC mutator
+  zaalokował co najmniej 1% sterty. Inaczej zwiększa licznik.
+- Po `GCShenNoProgressThreshold` (5) full GC bez postępu z rzędu nieudana alokacja od razu kończy
+  się `OutOfMemoryException`, bez kolejnego GC.
 - Nieudana alokacja nie uruchamia cyklu, więc każda taka porażka cofa licznik o jeden. Następna
   nieudana alokacja znów uruchomi full GC, który wyzeruje licznik, jeśli program złapał wyjątek i
   zwolnił pamięć.
+- Skąd drugi warunek: OpenJDK wymaga samego wolnego miejsca, liczonego w bajtach wolnych w
+  partycji mutatora. Tam regiony są małe (od 256 KB), a rezerwa ewakuacji to ok. 5% sterty. Tu
+  region ma 4 MB, a rezerwa to co najmniej 3 regiony. Na stercie 64 MB (16 regionów, 3 w
+  rezerwie) z ok. 36 MB żywych danych żaden cykl nie zostawia całego regionu ponad rezerwą.
+  Program mimo to działa dalej na miejscu, które cykle zwalniają w zajętych regionach (smoke
+  `shen-conc-pressure-full`: 3–8 MB alokacji między kolejnymi full GC, bez drugiego warunku OOM).
+  W GCSimulatorze przed OOM między ostatnimi full GC mutator alokuje 0–14 MB, czyli najwyżej
+  0,15% sterty 10 GB.
 
-Konfiguracje GCSimulatora blisko limitu (1 test naraz, timeout 300 s):
+Konfiguracje GCSimulatora blisko limitu (1 test naraz, timeout 300 s, z limitem 4 przebiegi na
+konfigurację):
 
 | Konfiguracja | stock GC | Shenandoah przed limitem | Shenandoah z limitem |
 |---|---|---|---|
-| 45, 257, 275 (`-lt 2`, dane rosną bez końca) | OOM po 47–78 s | timeout | OOM po 39 s |
-| 270 (40% danych przypiętych) | PASS 23 s | 1 z 3 przebiegów | PASS 11 s |
-| 285, 295 (ok. 9 GB żywych danych przy limicie 10,3 GB) | PASS 34–43 s | timeout | OOM po 36–48 s |
+| 45, 257, 275 (`-lt 2`, dane rosną bez końca) | OOM po 47–78 s | timeout | OOM po 35–49 s |
+| 270 (40% danych przypiętych) | PASS 23 s | 1 z 3 przebiegów | 3 z 4 PASS (13–17 s), raz OOM po 30 s |
+| 285 (ok. 9 GB żywych danych przy limicie 10,3 GB) | PASS 34–43 s | timeout | OOM po 53–68 s |
+| 295 (jak 285) | PASS 34–43 s | timeout | 2 z 4 PASS (24–30 s), 2 razy OOM po 38–42 s |
 
-- 285 i 295 nadal przegrywają ze stock GC, ale teraz szybko.
+- 270, 285 i 295 nadal przegrywają ze stock GC, ale już nie wiszą do timeoutu.
 - Shenandoah potrzebuje zapasu: rezerwy ewakuacji (5% sterty) plus 1% wolnego miejsca. Bez
   generacji każdy cykl znakuje całe 9 GB, a stock mieści te dane w limicie.
 - OpenJDK ma ten sam kompromis: przy stercie zapełnionej żywymi danymi Shenandoah rzuca

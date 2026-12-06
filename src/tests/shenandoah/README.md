@@ -69,7 +69,7 @@ needs no barriers. Knobs (hexadecimal, like every GC setting):
 | `DOTNET_GCShenFullSliceRegions=N` | full GC: plan and move the objects in slices of contiguous regions, one per pause thread, each with at least N regions (4 MB) of live objects (default 8; `0`: a slice per pause thread whatever the live size, for the tests) |
 | `DOTNET_GCShenUncommitDelayMs=N` | return the free regions to the OS N ms after they were freed (default 5000; `0`: at the end of the cycle that freed them; `-1`: never). `GC.Collect` with `GCCollectionMode.Aggressive` or low memory returns all of them at the end of its cycle |
 | `DOTNET_GCShenNoProgressThreshold=N` | GC overhead limit: after N full GCs in a row without progress, a failed allocation throws `OutOfMemoryException` without another collection (default 5; `0`: never; OpenJDK: `ShenandoahNoProgressThreshold`) |
-| `DOTNET_GCShenCriticalFreePercent=N` | a cycle makes progress if it leaves at least N% of the heap free above the evacuation reserve (default 1; OpenJDK: `ShenandoahCriticalFreeThreshold`) |
+| `DOTNET_GCShenCriticalFreePercent=N` | a cycle makes progress if it leaves at least N% of the heap free above the evacuation reserve; a full GC also does if the program allocated N% of the heap since the previous one (default 1; OpenJDK: `ShenandoahCriticalFreeThreshold`) |
 | `DOTNET_JitLoadRefBarrierFastPath=0` | JIT (linux-x64): call the load reference barrier helper for every reference load instead of testing the GC state inline first |
 | `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at final update refs (legal in fully interruptible code, informational) |
 

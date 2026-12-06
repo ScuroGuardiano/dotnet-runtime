@@ -120,10 +120,11 @@ struct Config
     // worker (each slice leaves the rest of its last destination region unused).
     uint32_t fullSliceRegions;
     // GC overhead limit (OpenJDK Shenandoah: ShenandoahNoProgressThreshold and
-    // ShenandoahCriticalFreeThreshold): after this many full GCs in a row that left less than
-    // criticalFreePercent of the heap free for the mutator (the free regions above the
-    // evacuation reserve), an allocation that fails ends in OutOfMemoryException without
-    // another collection. 0: never.
+    // ShenandoahCriticalFreeThreshold): after this many full GCs in a row without progress, an
+    // allocation that fails ends in OutOfMemoryException without another collection. 0: never.
+    // A full GC makes progress if it leaves criticalFreePercent of the heap free for the mutator
+    // (the free regions above the evacuation reserve), or if the mutator allocated that much
+    // since the previous full GC (see Heap::RecordProgress).
     uint32_t noProgressThreshold;
     uint32_t criticalFreePercent;
 };
@@ -1245,9 +1246,13 @@ private:
     volatile size_t m_lastCycleFreedRegions = SIZE_MAX;  // regions the last cycle freed
     volatile size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
     // GC overhead limit (see Config::noProgressThreshold): the free regions above the reserve
-    // a cycle must leave to make progress, and the full GCs in a row that made none.
+    // a cycle must leave to make progress, the bytes the mutator must allocate between two full
+    // GCs, the full GCs in a row that made no progress, and the allocated bytes at the end of
+    // the last full GC (GC thread only).
     volatile size_t m_criticalFreeRegions = 1;
+    volatile uint64_t m_criticalAllocatedBytes = 1;
     volatile int32_t m_noProgressFullGCs = 0;
+    uint64_t m_allocatedAtLastFullGC = 0;
     uint32_t* m_csetCandidates = nullptr;
     uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
     // Full GC: the compactible regions in contiguous index ranges [begin, end) of about the
@@ -1551,6 +1556,7 @@ void Heap::SetCommitLimit(size_t hardLimit)
     VolatileSet(&m_triggerFreeRegions, m_mutatorReserve + maxRegions / 4);
     VolatileSet(&m_stallFreeRegions, m_mutatorReserve + max((size_t)1, maxRegions / 16));
     VolatileSet(&m_criticalFreeRegions, max((size_t)1, maxRegions * g_config.criticalFreePercent / 100));
+    VolatileSet(&m_criticalAllocatedBytes, max((uint64_t)1, (uint64_t)maxRegions * RegionSize / 100 * g_config.criticalFreePercent));
     VolatileSet(&m_maxRegions, maxRegions);
 }
 
@@ -3284,29 +3290,45 @@ void Heap::HandleAllocationFailure(int attempt)
     RequestFullCycle(/* stw */ true, /* compact */ attempt != 0, reason_oos_soh);
 }
 
-// The end of a cycle: did it leave the mutator enough free regions (see
-// Config::noProgressThreshold)? Any cycle that did ends a run of full GCs without progress,
-// each full GC that did not extends it. As in OpenJDK, only the free space after the cycle
-// counts: a full GC that freed some regions but left less than criticalFreePercent of the
-// heap is no progress (the mutator would fill it at once and need another one).
+// The end of a cycle: did the program make progress (see Config::noProgressThreshold)? Any
+// cycle that left the mutator criticalFreePercent of the heap in free regions above the
+// reserve ends a run of full GCs without progress. A full GC that did not continues the run,
+// unless the mutator allocated as much since the previous full GC.
+//
+// OpenJDK requires the free space (ShenandoahMetricsSnapshot::is_good_progress), in bytes of
+// the mutator's free set. Here a free region is 4 MB and the reserve at least 3 of them: in a
+// small heap (64 MB: 16 regions, 3 reserved) whose live data fills the regions left after a
+// full GC, no cycle leaves a whole region above the reserve, yet the mutator keeps going on the
+// space that the cycles free in the regions in use (LrbSmoke, memory-pressure). What it
+// allocated between two full GCs tells that program (several MB in 64 MB) from one that
+// thrashes (GCSimulator: at most 0.15% of 10 GB between the last full GCs before the OOM).
 void Heap::RecordProgress(bool full)
 {
     size_t free = FreeRegionCount();
     size_t reserve = VolatileLoad(&m_mutatorReserve);
     size_t available = (free > reserve) ? free - reserve : 0;
-    if (available >= VolatileLoad(&m_criticalFreeRegions))
+    bool progress = (available >= VolatileLoad(&m_criticalFreeRegions));
+    if (full)
+    {
+        uint64_t allocated = VolatileLoad(&m_totalAllocatedBytes);
+        uint64_t allocatedSince = allocated - m_allocatedAtLastFullGC;
+        m_allocatedAtLastFullGC = allocated;
+        progress = progress || (allocatedSince >= VolatileLoad(&m_criticalAllocatedBytes));
+        if (!progress)
+        {
+            int32_t count = VolatileLoad(&m_noProgressFullGCs) + 1;
+            VolatileSet(&m_noProgressFullGCs, count);
+            if (g_config.trace)
+            {
+                fprintf(stderr, "[shenandoah] cycle %zu: full gc without progress (%zu regions free above the reserve, %zu needed; %llu KB allocated since the last full gc, %llu needed; %d in a row)\n",
+                    (size_t)m_gcCount, available, (size_t)VolatileLoad(&m_criticalFreeRegions),
+                    (unsigned long long)(allocatedSince >> 10), (unsigned long long)(VolatileLoad(&m_criticalAllocatedBytes) >> 10), count);
+            }
+        }
+    }
+    if (progress)
     {
         VolatileSet(&m_noProgressFullGCs, (int32_t)0);
-    }
-    else if (full)
-    {
-        int32_t count = VolatileLoad(&m_noProgressFullGCs) + 1;
-        VolatileSet(&m_noProgressFullGCs, count);
-        if (g_config.trace)
-        {
-            fprintf(stderr, "[shenandoah] cycle %zu: full gc without progress (%zu regions free above the reserve, %zu needed; %d in a row)\n",
-                (size_t)m_gcCount, available, (size_t)VolatileLoad(&m_criticalFreeRegions), count);
-        }
     }
 }
 
