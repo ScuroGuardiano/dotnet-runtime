@@ -1358,13 +1358,13 @@ private:
         uint64_t finalizable;
         uint32_t memoryLoad;
         double pausePercentage;
-        uint64_t pauseMicros[2];          // the first pause, the other ones
+        uint64_t pause100ns[2];           // the first pause, the other ones (100 ns)
         uint64_t genSize[total_generation_count][2];   // before, after
     };
     LastGCInfo m_lastFullBlockingGC = {};
     LastGCInfo m_lastBackgroundGC = {};
     SpinLock m_gcInfoLock;
-    uint64_t m_cyclePauseMicros[2] = {};
+    uint64_t m_cyclePause100ns[2] = {};
     uint32_t m_cyclePauses = 0;
     uint64_t m_cycleGenSizeBefore[total_generation_count] = {};
     int64_t m_lastCycleEndForPauseTicks = 0;
@@ -3414,8 +3414,8 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     }
     Trace(full ? "start (full gc)" : (stw ? "start (stop-the-world)" : "start (concurrent)"));
     RecordCycleStart();
-    m_cyclePauseMicros[0] = 0;
-    m_cyclePauseMicros[1] = 0;
+    m_cyclePause100ns[0] = 0;
+    m_cyclePause100ns[1] = 0;
     m_cyclePauses = 0;
     HeapSizesByGeneration(m_cycleGenSizeBefore);
     m_cycleUncommitRequests = VolatileLoad(&m_uncommitRequests);
@@ -3593,11 +3593,13 @@ void Heap::SuspendForPause()
 void Heap::ResumeAfterPause()
 {
     int64_t pauseTicks = GCToOSInterface::QueryPerformanceCounter() - m_pauseStart;
-    VolatileStore(&m_totalPauseDuration, m_totalPauseDuration + pauseTicks * 10000000 / m_qpf); // 100ns units
+    // 100 ns units, the same value for the total and the pauses of the cycle (GetGCMemoryInfo).
+    int64_t pause100ns = pauseTicks * 10000000 / m_qpf;
+    VolatileStore(&m_totalPauseDuration, m_totalPauseDuration + pause100ns);
     m_lastGCDuration = (size_t)(pauseTicks * 1000 / m_qpf);
     m_pauseCount++;
     int64_t pauseUs = pauseTicks * 1000000 / m_qpf;
-    m_cyclePauseMicros[(m_cyclePauses == 0) ? 0 : 1] += (uint64_t)pauseUs;
+    m_cyclePause100ns[(m_cyclePauses == 0) ? 0 : 1] += (uint64_t)pause100ns;
     m_cyclePauses++;
     g_stats.pauses++;
     g_stats.totalPauseUs += pauseUs;
@@ -5932,14 +5934,14 @@ void Heap::RecordGCInfo(bool concurrent)
     info.promoted = m_liveAfterLastGC;
     info.finalizable = m_finalizeQueue.FinalizableCount();
     info.memoryLoad = GetMemoryLoad();
-    info.pauseMicros[0] = m_cyclePauseMicros[0];
-    info.pauseMicros[1] = m_cyclePauseMicros[1];
+    info.pause100ns[0] = m_cyclePause100ns[0];
+    info.pause100ns[1] = m_cyclePause100ns[1];
     // The pause time of the cycle against the time since the end of the previous one.
     int64_t now = GCToOSInterface::QueryPerformanceCounter();
     if ((m_lastCycleEndForPauseTicks != 0) && (now > m_lastCycleEndForPauseTicks))
     {
         double elapsedMicros = (double)(now - m_lastCycleEndForPauseTicks) * 1000000.0 / (double)m_qpf;
-        info.pausePercentage = min(100.0, (double)(info.pauseMicros[0] + info.pauseMicros[1]) * 100.0 / elapsedMicros);
+        info.pausePercentage = min(100.0, (double)(info.pause100ns[0] + info.pause100ns[1]) / 10.0 * 100.0 / elapsedMicros);
     }
     m_lastCycleEndForPauseTicks = now;
 
@@ -6003,8 +6005,8 @@ void Heap::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* totalAva
         genInfoRaw[n++] = 0;                    // fragmentation after
     }
     // TimeSpan units (100 ns).
-    pauseInfoRaw[0] = info.pauseMicros[0] * 10;
-    pauseInfoRaw[1] = info.pauseMicros[1] * 10;
+    pauseInfoRaw[0] = info.pause100ns[0];
+    pauseInfoRaw[1] = info.pause100ns[1];
 }
 
 void Heap::DiagWalkObject(Object* obj, walk_fn fn, void* context)

@@ -12,7 +12,8 @@
 #   matches the regular expression $SKIP (default: /GC/Stress/) are left out.
 # run: runs every built test (priority <= $PRIORITY, default 0) with the VAR=value settings,
 #   $JOBS at a time (default 2), each with a timeout of $TIMEOUT seconds (default 600; the
-#   long-running GC tests are skipped unless $LONG=1), and writes <out dir>/results/<run name>.txt:
+#   long-running GC tests are skipped unless $LONG=1; $FILTER and $FILTER_OUT select test paths by
+#   regular expression), and writes <out dir>/results/<run name>.txt:
 #   "<test> PASS|FAIL|TIMEOUT|SKIP <exit code> <seconds> [reason]". A test passes with exit code 100.
 set -euo pipefail
 
@@ -123,6 +124,8 @@ run_one() {   # <describe file>: prints the result line
         reason="long-running"
     elif [[ -n "${FILTER:-}" && ! "$name" =~ $FILTER ]]; then
         return
+    elif [[ -n "${FILTER_OUT:-}" && "$name" =~ $FILTER_OUT ]]; then
+        return
     else
         reason=$(excluded "$name")
     fi
@@ -160,7 +163,7 @@ cmd_run() {
     out=$(realpath -m "$1"); root=$(realpath -m "$2"); run_name=$3; shift 3
     run_env=("$@")
     mkdir -p "$out/results" "$out/logs/$run_name"
-    export out root run_name tests PRIORITY LONG TIMEOUT FILTER
+    export out root run_name tests PRIORITY LONG TIMEOUT FILTER FILTER_OUT
     export -f run_one describe_value excluded
     # bash cannot export arrays: pass the settings through a variable.
     export SHEN_RUN_ENV

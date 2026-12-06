@@ -121,7 +121,7 @@ JOBS=2 ./run-runtime-tests.sh run /tmp/rt /tmp/overlay shen DOTNET_GCName=libclr
 `run` writes `<out>/results/<name>.txt` (`<test> PASS|FAIL|TIMEOUT|SKIP <exit code> <seconds>
 [reason]`) and the output of each test to `<out>/logs/<name>/`. Settings: `PRIORITY=1` (also the
 priority 1 tests, among them the GCSimulator configurations), `LONG=1` (the long-running GC tests),
-`FILTER=<regex>` (test paths), `TIMEOUT=<seconds>` (default 600), `JOBS=<n>`. More than 2 jobs can
+`FILTER=<regex>` (test paths), `FILTER_OUT=<regex>` (test paths left out), `TIMEOUT=<seconds>` (default 600), `JOBS=<n>`. More than 2 jobs can
 run out of memory on a small machine (the GC tests size their heaps from the physical memory).
 `SKIP=<regex>` at `build` leaves projects out (default `/GC/Stress/`, the reliability framework
 driven by its own configuration).
