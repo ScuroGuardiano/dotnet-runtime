@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–8 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` przechodzą poza ograniczeniami środowiska i braku generacji), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–9 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -791,11 +791,90 @@ Ograniczenia:
   limicie 10,3 GB, czyli 75% cgroup, tym samym co w stock) przekraczają 300 s, a stock kończy je w
   35–45 s. Każdy cykl Shenandoah musi oznaczyć całe 9 GB, żeby odzyskać najwyżej ok. 1 GB; stock
   zbiera krótkożyjące dane tanio w gen0. W trybie STW 55 s z 60 s to pauzy.
-- Przy zapełnionej stercie Shenandoah nie rzuca szybko `OutOfMemoryException`: kolejne full GC
+- (Naprawione w etapie 9: limit narzutu GC.) Przy zapełnionej stercie Shenandoah nie rzucał szybko `OutOfMemoryException`: kolejne full GC
   zwalniają po trochę, więc alokacje się udają. Tam, gdzie stock kończy się OOM (45, 257, 275),
   Shenandoah wpada w timeout.
 - Cały GC działa jako generacja 2. `CollectionCount(0/1)` liczy cykle tak jak `CollectionCount(2)`,
   a `ephemeral` w `GetGCMemoryInfo` jest pusty.
+
+### Etap 9 — testy `src/tests/JIT` i limit narzutu GC (linux-x64)
+
+**Harness dla testów JIT.** `runtime-tests` buduje teraz również `src/tests/JIT` (6700
+projektów, z czego 2536 w IL).
+- `Main` testów C# generuje, tak jak w drzewie testów, `XUnitWrapperGenerator`
+  (`src/tests/Common`). Generator uwzględnia `[Fact]`, `[Theory]` i atrybuty filtrów
+  (`ActiveIssue`, `ConditionalFact`, `SkipOnCoreClr`, `OuterLoop`…).
+- Te atrybuty pochodzą z pakietu `Microsoft.DotNet.XUnitExtensions`, który jest tylko na feedach
+  dnceng. `build` pobiera jego źródła z VMR `dotnet/dotnet` w commicie przypiętym przez
+  `eng/Version.Details.xml` i buduje bibliotekę sam.
+- Test IL bez `.entrypoint` (w drzewie: biblioteka wołana przez merged runner) jest budowany jako
+  biblioteka. Uruchamia go `ShenILRunner`, który refleksją stosuje te same reguły co generator.
+- `Microsoft.NET.Sdk.IL` i ilasm pochodzą z nuget.org.
+- Projekty są budowane partiami, bo jeden przebieg MSBuild po 6500 projektach urósł do 6 GB i
+  zabił go OOM-killer.
+
+Nie buduje się 8 z 6509 projektów, bo potrzebują pakietów spoza nuget.org albo testera
+`debuginfo`.
+
+**Błąd znaleziony i naprawiony:** `JIT/Directed/tailcall/more_tailcalls` kończył się przepełnieniem
+stosu.
+- Stub `CallTailCallTarget` przenośnych tailcalli zapisuje adres powrotu z wywołania celu
+  (`StubHelpers.NextCallReturnAddress`, w JIT etykieta `GT_LABEL` przy najbliższym wywołaniu).
+  Dzięki temu dispatcher rozpoznaje kolejny tailcall z celu.
+- Z LRB stub ładuje argumenty z bufora przez barierę, więc etykietę przejmowało wywołanie helpera
+  LRB. Każdy tailcall przez helper otwierał wtedy nowy dispatcher i stos rósł bez końca.
+- Poprawka: `genDefinePendingCallLabel` pomija `CORINFO_HELP_LOAD_REF_BARRIER`, tak jak już
+  pomija inne helpery wstawiane przed właściwym wywołaniem (walidator CFG, `VIRTUAL_FUNC_PTR`,
+  memset/memcpy).
+
+**Wyniki** (priorytet 0+1, 4 testy naraz):
+
+| Tryb | PASS | FAIL | SKIP |
+|---|---|---|---|
+| stock GC | 6417 | 63 | 146 |
+| Shenandoah | 6416 | 64 | 146 |
+| verify (`GCShenVerify=1 GCShenContinuous=1`) | 6416 | 64 | 146 |
+
+- 63 porażki są wspólne ze stock GC. Prawie wszystkie to testy z natywnymi bibliotekami, które
+  drzewo testów buduje CMake-iem (`jit64/hfa`, `callconv`, `StructABI`, `SIMD/Vector3Interop`…:
+  `DllNotFoundException`). Reszta (np. `forceinlining`, wrażliwe na optymalizacje) pada tak samo
+  na stock.
+- Jedyna różnica to `JIT/Methodical/tailcall_v4/hijacking`. Ten test pada też na stock GC z
+  `DOTNET_ReadyToRun=0` (a przechodzi z `TC_OnStackReplacement=0`).
+  - Bez R2R `DispatchTailCalls` z CoreLib jest kompilowany w tier0 z OSR. Po przejściu OSR pętla
+    dispatchera woła cel z innej głębokości stosu, a test sprawdza właśnie stałość adresu
+    argumentu.
+  - Shenandoah zawsze wyłącza kod R2R, bo nie ma w nim LRB (bariera L7, §2).
+
+**Testy GC z nowym harnessem** (generator zamiast runnera refleksyjnego, z limitem narzutu GC):
+stock 175, Shenandoah 175, STW 175, verify 174 z 175 (`GCHandleCollector/Usage`, przypis ¹ etapu 8).
+
+**Limit narzutu GC (szybki `OutOfMemoryException`)**, wzorowany na OpenJDK
+(`ShenandoahNoProgressThreshold=5`, `ShenandoahCriticalFreeThreshold=1`; `shenandoah_globals.hpp`,
+`ShenandoahHeap::allocate_memory`):
+- Full GC „nie robi postępu", jeśli po nim ponad rezerwą ewakuacji zostaje mniej niż
+  `GCShenCriticalFreePercent` (1%) sterty. Jak w OpenJDK liczy się tylko wolne miejsce po cyklu:
+  full GC, który coś zwolnił, ale zostawił mniej, też nie robi postępu.
+- Każdy cykl, który zostawia tyle miejsca, zeruje licznik.
+- Po `GCShenNoProgressThreshold` (5) takich full GC z rzędu nieudana alokacja od razu kończy się
+  `OutOfMemoryException`, bez kolejnego GC.
+- Nieudana alokacja nie uruchamia cyklu, więc każda taka porażka cofa licznik o jeden. Następna
+  nieudana alokacja znów uruchomi full GC, który wyzeruje licznik, jeśli program złapał wyjątek i
+  zwolnił pamięć.
+
+Konfiguracje GCSimulatora blisko limitu (1 test naraz, timeout 300 s):
+
+| Konfiguracja | stock GC | Shenandoah przed limitem | Shenandoah z limitem |
+|---|---|---|---|
+| 45, 257, 275 (`-lt 2`, dane rosną bez końca) | OOM po 47–78 s | timeout | OOM po 39 s |
+| 270 (40% danych przypiętych) | PASS 23 s | 1 z 3 przebiegów | PASS 11 s |
+| 285, 295 (ok. 9 GB żywych danych przy limicie 10,3 GB) | PASS 34–43 s | timeout | OOM po 36–48 s |
+
+- 285 i 295 nadal przegrywają ze stock GC, ale teraz szybko.
+- Shenandoah potrzebuje zapasu: rezerwy ewakuacji (5% sterty) plus 1% wolnego miejsca. Bez
+  generacji każdy cykl znakuje całe 9 GB, a stock mieści te dane w limicie.
+- OpenJDK ma ten sam kompromis: przy stercie zapełnionej żywymi danymi Shenandoah rzuca
+  `OutOfMemoryError` po `ShenandoahNoProgressThreshold` full GC bez postępu.
 
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
@@ -806,6 +885,7 @@ Ograniczenia:
    rozsianych po stercie ją fragmentuje (`GCSimulator_270`).
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
-6. Szybki `OutOfMemoryException`, gdy kolejne full GC prawie nic nie zwalniają (odpowiednik
-   „GC overhead limit"), zamiast młócenia do timeoutu.
-7. Kolejne katalogi `src/tests` (baseservices, wybrane JIT) przez `runtime-tests`.
+6. Natywne biblioteki testów (CMake w `src/tests`) w `runtime-tests`: bez nich ok. 60 testów JIT
+   (`jit64/hfa`, `callconv`, `StructABI`…) pada na `DllNotFoundException`.
+7. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`; kod R2R z LRB
+   (crossgen2), żeby Shenandoah nie musiał JIT-ować całego CoreLib.
