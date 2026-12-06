@@ -76,7 +76,7 @@ build_tools() {
 # The IL projects none of whose sources has an .entrypoint (their tests are [Fact] methods).
 il_libraries() {
     local p dir src found
-    grep "\.ilproj$" "$out/projects.txt" | while read -r p; do
+    { grep "\.ilproj$" "$out/projects.txt" || true; } | while read -r p; do
         dir=$(dirname "$p")
         found=0
         while read -r src; do
