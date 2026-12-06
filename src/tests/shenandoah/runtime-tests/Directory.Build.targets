@@ -1,7 +1,17 @@
 <!-- See Directory.Build.props. -->
 <Project>
+  <!-- An IL test none of whose sources has an .entrypoint (run-runtime-tests.sh lists them): a
+       library of [Fact] methods, run by ShenILRunner. -->
+  <PropertyGroup Condition="'$(MSBuildProjectExtension)' == '.ilproj' and '$(OutputType)' == 'Exe' and Exists('$(ShenTestOut)/il-libraries.txt')">
+    <ShenILLibrary Condition="$([System.IO.File]::ReadAllText('$(ShenTestOut)/il-libraries.txt').Contains('$(MSBuildProjectFullPath)'))">true</ShenILLibrary>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(ShenILLibrary)' == 'true'">
+    <OutputType>Library</OutputType>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(CLRTestKind)' == 'BuildOnly' or '$(CLRTestKind)' == 'SharedLibrary' or '$(MSBuildProjectName)' == 'CoreCLRTestLibrary'">
     <OutputType>Library</OutputType>
+    <ShenILLibrary>false</ShenILLibrary>
   </PropertyGroup>
   <!-- In the test tree the merged runner references the test library and xunit. -->
   <ItemGroup Condition="'$(MSBuildProjectName)' != 'CoreCLRTestLibrary'">
@@ -10,18 +20,18 @@
   <ItemGroup>
     <PackageReference Remove="xunit" />
     <PackageReference Include="xunit.extensibility.core" Version="$(XUnitVersion)" />
+    <PackageReference Include="xunit.extensibility.execution" Version="$(XUnitVersion)" />
     <PackageReference Include="xunit.assert" Version="$(XUnitVersion)" />
+    <Reference Include="Microsoft.DotNet.XUnitExtensions">
+      <HintPath>$(ShenTestOut)/tools/xue/Microsoft.DotNet.XUnitExtensions.dll</HintPath>
+    </Reference>
   </ItemGroup>
-  <!-- [Fact] tests without a Main of their own: add one (the test tree generates it). -->
-  <Target Name="ShenAddFactRunner" BeforeTargets="CoreCompile" Condition="'$(OutputType)' == 'Exe'">
-    <ItemGroup>
-      <_ShenSource Include="@(Compile)">
-        <HasMain>$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(FullPath)')), '\bstatic\b[^;{}=]*\bMain\s*\('))</HasMain>
-      </_ShenSource>
-      <_ShenMain Include="@(_ShenSource)" Condition="'%(HasMain)' == 'True'" />
-      <Compile Include="$(MSBuildThisFileDirectory)FactRunner.cs" Condition="'@(_ShenMain)' == ''" />
-    </ItemGroup>
-  </Target>
+  <!-- As in the test tree: the Main of a C# test (from its [Fact] methods and their filter
+       attributes) when it has none. -->
+  <ItemGroup Condition="'$(Language)' == 'C#' and '$(MSBuildProjectName)' != 'CoreCLRTestLibrary'">
+    <Analyzer Include="$(ShenTestOut)/tools/gen/XUnitWrapperGenerator.dll" />
+  </ItemGroup>
+  <Import Project="$(TestSourceDir)Common/XUnitWrapperGenerator/XUnitWrapperGenerator.props" />
 
   <!-- One line per property, for run-runtime-tests.sh. -->
   <Target Name="ShenDescribe">
@@ -29,6 +39,7 @@
       <_ShenLine Include="project=$(MSBuildProjectFullPath)" />
       <_ShenLine Include="target=$(TargetPath)" />
       <_ShenLine Include="outputtype=$(OutputType)" />
+      <_ShenLine Include="illibrary=$(ShenILLibrary)" />
       <_ShenLine Include="kind=$(CLRTestKind)" />
       <_ShenLine Include="priority=$(CLRTestPriority)" />
       <_ShenLine Include="args=$(CLRTestExecutionArguments)" />

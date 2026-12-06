@@ -119,6 +119,13 @@ struct Config
     // Full GC: the least live data, in regions, of a slice planned and moved by one pause
     // worker (each slice leaves the rest of its last destination region unused).
     uint32_t fullSliceRegions;
+    // GC overhead limit (OpenJDK Shenandoah: ShenandoahNoProgressThreshold and
+    // ShenandoahCriticalFreeThreshold): after this many full GCs in a row that left less than
+    // criticalFreePercent of the heap free for the mutator (the free regions above the
+    // evacuation reserve), an allocation that fails ends in OutOfMemoryException without
+    // another collection. 0: never.
+    uint32_t noProgressThreshold;
+    uint32_t criticalFreePercent;
 };
 
 static Config g_config;
@@ -136,6 +143,7 @@ struct Stats
     volatile int64_t degeneratedCycles;  // concurrent cycles finished in a pause
     volatile int64_t fullGCs;            // stop-the-world mark-compact collections
     volatile int64_t evacuationOOMs;     // cycles whose evacuation ran out of memory (then a full GC)
+    volatile int64_t overheadLimitOOMs;  // allocations failed by the GC overhead limit
     volatile int64_t compactedBytes;     // moved by the full GCs
     volatile int64_t updateRefsPhases;
     volatile int64_t csetRegions;
@@ -173,7 +181,7 @@ static void PrintStats()
 {
     fprintf(stderr,
         "[shenandoah] cycles: %lld, concurrent: %lld, degenerated: %lld, update-refs phases: %lld, cset regions: %lld, evacuated: %lld KB, freed regions: %lld\n"
-        "[shenandoah] full gcs: %lld, evacuation out of memory: %lld, moved by full gcs: %lld KB\n"
+        "[shenandoah] full gcs: %lld, evacuation out of memory: %lld, moved by full gcs: %lld KB, gc overhead limit: %lld\n"
         "[shenandoah] triggers: budget %lld, free regions %lld, adaptive %lld, pacing delays: %lld (%lld ms)\n"
         "[shenandoah] objects allocated during marking: %lld KB traced concurrently, %lld KB at final mark\n"
         "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, allocation stalls: %lld\n"
@@ -182,7 +190,7 @@ static void PrintStats()
         (long long)g_stats.cycles, (long long)g_stats.concurrentCycles, (long long)g_stats.degeneratedCycles,
         (long long)g_stats.updateRefsPhases, (long long)g_stats.csetRegions,
         (long long)(g_stats.evacuatedBytes / 1024), (long long)g_stats.freedRegions,
-        (long long)g_stats.fullGCs, (long long)g_stats.evacuationOOMs, (long long)(g_stats.compactedBytes / 1024),
+        (long long)g_stats.fullGCs, (long long)g_stats.evacuationOOMs, (long long)(g_stats.compactedBytes / 1024), (long long)g_stats.overheadLimitOOMs,
         (long long)g_stats.budgetTriggers, (long long)g_stats.regionTriggers, (long long)g_stats.adaptiveTriggers,
         (long long)g_stats.pacingDelays, (long long)(g_stats.pacingDelayUs / 1000),
         (long long)(g_stats.concurrentNewObjectBytes / 1024), (long long)(g_stats.finalMarkNewObjectBytes / 1024),
@@ -222,6 +230,8 @@ static void LoadConfig()
     g_config.pacing = GetConfig("GCShenPacing", 1) != 0;
     g_config.uncommitDelayMs = GetConfig("GCShenUncommitDelayMs", 5000);
     g_config.fullSliceRegions = (uint32_t)min(max((int64_t)0, GetConfig("GCShenFullSliceRegions", 8)), (int64_t)1 << 20);
+    g_config.noProgressThreshold = (uint32_t)min(max((int64_t)0, GetConfig("GCShenNoProgressThreshold", 5)), (int64_t)1000000);
+    g_config.criticalFreePercent = (uint32_t)min(max((int64_t)0, GetConfig("GCShenCriticalFreePercent", 1)), (int64_t)100);
     // Megabytes allocated during concurrent marking above which the new objects are marked
     // concurrently (0: always, -1: never).
     int64_t newObjectsMB = GetConfig("GCShenConcNewObjectsMB", 8);
@@ -1120,6 +1130,8 @@ private:
     void RecordCycleStart();
     void RecordCycleEnd(bool measured);
     void HandleAllocationFailure(int attempt);
+    void RecordProgress(bool full);
+    bool GCOverheadLimitExceeded();
     void CollectInline(CollectReason reason, uint32_t gcReason = UINT32_MAX);
     void RequestFullCycle(bool stw, bool compact, uint32_t gcReason);
     template <typename TCond> void WaitForCycles(TCond cond);
@@ -1232,6 +1244,10 @@ private:
     volatile size_t m_triggerFreeRegions = 0;             // concurrent mode: start a cycle at this many free regions
     volatile size_t m_lastCycleFreedRegions = SIZE_MAX;  // regions the last cycle freed
     volatile size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
+    // GC overhead limit (see Config::noProgressThreshold): the free regions above the reserve
+    // a cycle must leave to make progress, and the full GCs in a row that made none.
+    volatile size_t m_criticalFreeRegions = 1;
+    volatile int32_t m_noProgressFullGCs = 0;
     uint32_t* m_csetCandidates = nullptr;
     uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
     // Full GC: the compactible regions in contiguous index ranges [begin, end) of about the
@@ -1534,6 +1550,7 @@ void Heap::SetCommitLimit(size_t hardLimit)
     VolatileSet(&m_mutatorReserve, min(max((size_t)3, maxRegions / 20), maxRegions / 4));
     VolatileSet(&m_triggerFreeRegions, m_mutatorReserve + maxRegions / 4);
     VolatileSet(&m_stallFreeRegions, m_mutatorReserve + max((size_t)1, maxRegions / 16));
+    VolatileSet(&m_criticalFreeRegions, max((size_t)1, maxRegions * g_config.criticalFreePercent / 100));
     VolatileSet(&m_maxRegions, maxRegions);
 }
 
@@ -2259,6 +2276,10 @@ Object* Heap::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
     uint8_t* obj = TryAllocate(acontext, size, flags, /* useReserve */ false);
     for (int attempt = 0; (obj == nullptr) && (attempt < 3); attempt++)
     {
+        if (GCOverheadLimitExceeded())
+        {
+            break;
+        }
         // Out of regions: let a cycle free some and retry. The first retry follows a regular
         // cycle, the next ones a full GC; the last one may take the regions kept for the
         // evacuation (a cycle that has no room to evacuate ends with a full GC, which
@@ -3263,6 +3284,57 @@ void Heap::HandleAllocationFailure(int attempt)
     RequestFullCycle(/* stw */ true, /* compact */ attempt != 0, reason_oos_soh);
 }
 
+// The end of a cycle: did it leave the mutator enough free regions (see
+// Config::noProgressThreshold)? Any cycle that did ends a run of full GCs without progress,
+// each full GC that did not extends it. As in OpenJDK, only the free space after the cycle
+// counts: a full GC that freed some regions but left less than criticalFreePercent of the
+// heap is no progress (the mutator would fill it at once and need another one).
+void Heap::RecordProgress(bool full)
+{
+    size_t free = FreeRegionCount();
+    size_t reserve = VolatileLoad(&m_mutatorReserve);
+    size_t available = (free > reserve) ? free - reserve : 0;
+    if (available >= VolatileLoad(&m_criticalFreeRegions))
+    {
+        VolatileSet(&m_noProgressFullGCs, (int32_t)0);
+    }
+    else if (full)
+    {
+        int32_t count = VolatileLoad(&m_noProgressFullGCs) + 1;
+        VolatileSet(&m_noProgressFullGCs, count);
+        if (g_config.trace)
+        {
+            fprintf(stderr, "[shenandoah] cycle %zu: full gc without progress (%zu regions free above the reserve, %zu needed; %d in a row)\n",
+                (size_t)m_gcCount, available, (size_t)VolatileLoad(&m_criticalFreeRegions), count);
+        }
+    }
+}
+
+// An allocation that failed: true if it must end in OutOfMemoryException without another
+// collection (the GC overhead limit). The heap stays full until something frees memory, but a
+// failed allocation does not start a cycle: each failure takes back one of the full GCs
+// without progress, so that the next one runs a full GC, which ends the run if the program
+// freed memory meanwhile (e.g. it caught the exception and dropped its data).
+bool Heap::GCOverheadLimitExceeded()
+{
+    int32_t threshold = (int32_t)g_config.noProgressThreshold;
+    if (threshold == 0)
+    {
+        return false;
+    }
+    int32_t count = VolatileLoad(&m_noProgressFullGCs);
+    if ((count < threshold) || (Interlocked::CompareExchange(&m_noProgressFullGCs, threshold - 1, count) != count))
+    {
+        return false;
+    }
+    Interlocked::Increment(&g_stats.overheadLimitOOMs);
+    if (g_config.trace)
+    {
+        fprintf(stderr, "[shenandoah] allocation failed: %d full GCs in a row without progress (GC overhead limit)\n", count);
+    }
+    return true;
+}
+
 // Runs a full cycle in a single pause on the calling thread. gcReason: the gc_reason of the
 // GC events (by default from reason).
 void Heap::CollectInline(CollectReason reason, uint32_t gcReason)
@@ -3418,6 +3490,7 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     m_haveCset = false;
     g_stats.cycles++;
     int64_t freedAtStart = VolatileLoad(&g_stats.freedRegions);
+    int64_t fullGCsAtStart = g_stats.fullGCs;
     if (!stw)
     {
         g_stats.concurrentCycles++;
@@ -3500,6 +3573,7 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     UncommitFreeRegions(uncommitAll);
     RecordGCInfo(/* concurrent */ !stw);
     VolatileSet(&m_lastCycleFreedRegions, (size_t)(VolatileLoad(&g_stats.freedRegions) - freedAtStart));
+    RecordProgress(/* full */ g_stats.fullGCs != fullGCsAtStart);
     VolatileSet(&m_cycleActive, false);
     Trace("end");
 }

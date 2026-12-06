@@ -20,6 +20,9 @@
     <RunningOnUnix>true</RunningOnUnix>
     <NetCoreAppToolCurrent>net10.0</NetCoreAppToolCurrent>
     <XUnitVersion>2.9.3</XUnitVersion>
+    <!-- XUnitWrapperGenerator: the build priority ([OuterLoop] tests are left out at 0). -->
+    <Priority Condition="'$(Priority)' == ''">1</Priority>
+    <TestBinDir>$(ShenTestOut)/bin/</TestBinDir>
 
     <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
@@ -35,6 +38,8 @@
     <RunAnalyzers>false</RunAnalyzers>
     <UseAppHost>false</UseAppHost>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Thousands of test outputs: link the copied references instead of copying them. -->
+    <CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>portable</DebugType>
     <Optimize Condition="'$(Optimize)' == ''">true</Optimize>

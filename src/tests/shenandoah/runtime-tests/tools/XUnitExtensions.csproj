@@ -1,0 +1,23 @@
+<!--
+  Microsoft.DotNet.XUnitExtensions (ActiveIssue, OuterLoop, ConditionalFact, TestPlatforms...),
+  built by run-runtime-tests.sh from the sources of the version the repository pins (only the
+  dnceng feeds have the package). $(ShenXueSource): the Microsoft.DotNet.XUnitExtensions.Shared
+  directory of that version.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Microsoft.DotNet.XUnitExtensions</AssemblyName>
+    <RootNamespace>Microsoft.DotNet.XUnitExtensions</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS8632;CS0618;NU1603</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.extensibility.core" Version="$(XUnitVersion)" />
+    <PackageReference Include="xunit.extensibility.execution" Version="$(XUnitVersion)" />
+  </ItemGroup>
+  <Import Project="$(ShenXueSource)/Microsoft.DotNet.XUnitExtensions.Shared.projitems" />
+</Project>

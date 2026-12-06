@@ -1,0 +1,14 @@
+<!-- ShenILRunner: runs the [Fact] methods of an IL test without an entry point (see ILRunner.cs). -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ShenILRunner</AssemblyName>
+    <Nullable>disable</Nullable>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ILRunner.cs" />
+  </ItemGroup>
+</Project>

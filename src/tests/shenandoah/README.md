@@ -68,6 +68,8 @@ needs no barriers. Knobs (hexadecimal, like every GC setting):
 | `DOTNET_GCShenPacing=0` | concurrent mode: no allocation pacing. By default a thread that takes a new allocation chunk while a cycle runs waits (at most 10 ms each time) when the heap allocated since the cycle started is ahead of the cycle's expected progress, so the free regions last until the cycle ends instead of the threads stalling until it does |
 | `DOTNET_GCShenFullSliceRegions=N` | full GC: plan and move the objects in slices of contiguous regions, one per pause thread, each with at least N regions (4 MB) of live objects (default 8; `0`: a slice per pause thread whatever the live size, for the tests) |
 | `DOTNET_GCShenUncommitDelayMs=N` | return the free regions to the OS N ms after they were freed (default 5000; `0`: at the end of the cycle that freed them; `-1`: never). `GC.Collect` with `GCCollectionMode.Aggressive` or low memory returns all of them at the end of its cycle |
+| `DOTNET_GCShenNoProgressThreshold=N` | GC overhead limit: after N full GCs in a row without progress, a failed allocation throws `OutOfMemoryException` without another collection (default 5; `0`: never; OpenJDK: `ShenandoahNoProgressThreshold`) |
+| `DOTNET_GCShenCriticalFreePercent=N` | a cycle makes progress if it leaves at least N% of the heap free above the evacuation reserve (default 1; OpenJDK: `ShenandoahCriticalFreeThreshold`) |
 | `DOTNET_JitLoadRefBarrierFastPath=0` | JIT (linux-x64): call the load reference barrier helper for every reference load instead of testing the GC state inline first |
 | `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at final update refs (legal in fully interruptible code, informational) |
 
@@ -106,14 +108,23 @@ The test tree (`src/tests`) is built by the Arcade SDK from the dnceng feeds. `r
 builds its projects with a plain .NET 10 SDK and nuget.org only instead: the test projects are
 evaluated as they are (`CLRTest*` properties, `issues.targets`, the conditions for linux-x64
 CoreCLR), with `Directory.Build.props`/`.targets` of `runtime-tests` in place of the tree's ones
-(xunit from nuget.org, `CoreCLRTestLibrary` referenced by every test, a reflection runner for the
-`[Fact]` methods of tests without a `Main`). Merged test runners are not built: their tests run one
-by one, each in its own process.
+(xunit from nuget.org, `CoreCLRTestLibrary` referenced by every test). As in the tree,
+`XUnitWrapperGenerator` (`src/tests/Common`) generates the `Main` of the C# tests from their
+`[Fact]` methods and their filter attributes (`ActiveIssue`, `ConditionalFact`, `SkipOnCoreClr`...).
+Those come from `Microsoft.DotNet.XUnitExtensions`, which only the dnceng feeds have: `build`
+fetches its sources at the commit `eng/Version.Details.xml` pins (VMR `dotnet/dotnet`) and builds
+it. An IL test without `.entrypoint` (in the tree, a library called by a merged runner) is built as
+a library and run by `ShenILRunner` (`tools/ILRunner.cs`), which applies the same rules by
+reflection. Merged test runners are not built: their tests run one by one, each in its own process.
+`build` needs nuget.org and github.com, and builds the projects in batches (`BATCH=<n>`, default
+600: one MSBuild run over the ~6500 JIT projects grows past 6 GB).
 
 ```bash
 cd src/tests/shenandoah/runtime-tests
 # describe and build every project under src/tests/GC (into /tmp/rt), and the exclusions of issues.targets
 ./run-runtime-tests.sh build /tmp/rt GC
+# or the JIT tests (src/tests/JIT is not in the default sparse checkout: git sparse-checkout add src/tests/JIT)
+./run-runtime-tests.sh build /tmp/jit JIT
 # run the priority 0 tests on the fork overlay with Shenandoah, 2 at a time
 JOBS=2 ./run-runtime-tests.sh run /tmp/rt /tmp/overlay shen DOTNET_GCName=libclrgcshen.so
 ```
