@@ -13,6 +13,11 @@
     <OutputType>Library</OutputType>
     <ShenILLibrary>false</ShenILLibrary>
   </PropertyGroup>
+  <!-- The test tree restores the packages of every test into one assets file, whatever a project
+       sets (some JIT/Performance projects name a config directory that no longer exists). -->
+  <PropertyGroup>
+    <ProjectAssetsFile>$(MSBuildProjectExtensionsPath)project.assets.json</ProjectAssetsFile>
+  </PropertyGroup>
   <!-- In the test tree the merged runner references the test library and xunit. -->
   <ItemGroup Condition="'$(MSBuildProjectName)' != 'CoreCLRTestLibrary'">
     <ProjectReference Include="$(TestLibraryProjectPath)" Condition="'@(ProjectReference->AnyHaveMetadataValue('Filename', 'CoreCLRTestLibrary'))' != 'true'" />
