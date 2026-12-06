@@ -19,7 +19,8 @@
 #   $JOBS at a time (default 2), each with a timeout of $TIMEOUT seconds (default 600; the
 #   long-running GC tests are skipped unless $LONG=1; $FILTER and $FILTER_OUT select test paths by
 #   regular expression), and writes <out dir>/results/<run name>.txt:
-#   "<test> PASS|FAIL|TIMEOUT|SKIP <exit code> <seconds> [reason]". A test passes with exit code 100.
+#   "<test> PASS|FAIL|TIMEOUT|KILLED|SKIP <exit code> <seconds> [reason]". A test passes with exit
+#   code 100; KILLED: SIGKILL before the timeout (the OOM killer).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -31,7 +32,7 @@ msbuild_props() {
     echo "-p:DirectoryBuildPropsPath=$here/Directory.Build.props" \
          "-p:DirectoryBuildTargetsPath=$here/Directory.Build.targets" \
          "-p:ShenTestOut=$out" "-p:RestoreConfigFile=$repo/src/tests/shenandoah/NuGet.config" \
-         "-nologo" "-tl:false"
+         "-nologo" "-tl:false" "-nodeReuse:false"
 }
 
 describe_value() {   # <describe file> <key>: the first value
@@ -58,7 +59,7 @@ build_tools() {
         git -C "$tools/xue-src" checkout -q FETCH_HEAD
         touch "$tools/xue-src/$sha"
     fi
-    local -a common=(-c Release -nologo -tl:false -v:q -clp:ErrorsOnly
+    local -a common=(-c Release -nologo -tl:false -nodeReuse:false -v:q -clp:ErrorsOnly
         -p:ImportDirectoryBuildProps=false -p:ImportDirectoryBuildTargets=false
         "-p:RestoreConfigFile=$repo/src/tests/shenandoah/NuGet.config")
     $dotnet_sdk build "$here/tools/XUnitExtensions.csproj" "${common[@]}" -p:XUnitVersion=2.9.3 \
@@ -165,10 +166,12 @@ EOF
             done < "$batch"
             echo '</ItemGroup></Project>'
         } > "$batch.proj"
-        $dotnet_sdk build "$batch.proj" -m -nodeReuse:false -c Release $(msbuild_props) -v:q -clp:ErrorsOnly >> "$out/build.log" 2>&1 || true
+        $dotnet_sdk build "$batch.proj" -m -c Release $(msbuild_props) -v:q -clp:ErrorsOnly >> "$out/build.log" 2>&1 || true
         echo "built $(basename "$batch"): $(grep -cE "error [A-Z]+[0-9]+" "$out/build.log" || true) errors so far"
     done
     grep -E "error [A-Z]+[0-9]+" "$out/build.log" | sed -E 's/^.*\[(.*)\]$/\1/' | sort | uniq -c | sort -rn > "$out/build-errors.txt" || true
+    # The compiler server of the build stays in memory (more than a GB) otherwise.
+    $dotnet_sdk build-server shutdown > /dev/null 2>&1 || true
     echo "projects with build errors: $(cut -c9- "$out/build-errors.txt" | sort -u | wc -l) (see build-errors.txt, build.log)"
 
     # Exclusions of the test tree for linux-x64 CoreCLR.
@@ -244,7 +247,8 @@ run_one() {   # <describe file>: prints the result line
     (cd "$(dirname "$target")" && env "${run_env[@]}" "${envs[@]}" timeout -k 10 "${TIMEOUT:-600}" "${command[@]}" $args) > "$log" 2>&1 || status=$?
     elapsed=$(printf "%.1f" "$(echo "$(date +%s.%N) - $start" | bc)")
     if [[ $status -eq 100 ]]; then result=PASS
-    elif [[ $status -eq 124 || $status -eq 137 ]]; then result=TIMEOUT
+    elif [[ $status -eq 124 ]] || [[ $status -eq 137 ]] && (( ${elapsed%.*} >= ${TIMEOUT:-600} )); then result=TIMEOUT
+    elif [[ $status -eq 137 ]]; then result=KILLED   # SIGKILL before the timeout: the OOM killer
     else result=FAIL
     fi
     echo "$name $result $status $elapsed"
@@ -260,7 +264,7 @@ cmd_run() {
     export SHEN_RUN_ENV
     SHEN_RUN_ENV=$(printf '%s\n' "${run_env[@]}")
     ls "$out"/describe/*.txt | xargs -P "${JOBS:-2}" -I{} bash -c 'mapfile -t run_env <<< "$SHEN_RUN_ENV"; [[ -z "${run_env[0]}" ]] && run_env=(); run_one "$1"' _ {} \
-        | tee "$out/results/$run_name.txt.tmp" | grep --line-buffered -E " (FAIL|TIMEOUT) " || true
+        | tee "$out/results/$run_name.txt.tmp" | grep --line-buffered -E " (FAIL|TIMEOUT|KILLED) " || true
     sort "$out/results/$run_name.txt.tmp" > "$out/results/$run_name.txt"
     rm -f "$out/results/$run_name.txt.tmp"
     echo "$run_name: $(awk '{print $2}' "$out/results/$run_name.txt" | sort | uniq -c | tr '\n' ' ')"
