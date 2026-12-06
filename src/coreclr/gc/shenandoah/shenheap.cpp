@@ -112,6 +112,10 @@ struct Config
     // it takes a new chunk) that allocates faster than the running cycle progresses (like the
     // pacer of OpenJDK's Shenandoah), instead of only stalling it until the cycle ends.
     bool     pacing;
+    // Free regions are returned to the OS this long after they were freed (0: right after
+    // the cycle that freed them; -1 never), and all of them after an aggressive or
+    // low-memory GC.Collect.
+    int64_t  uncommitDelayMs;
     // Full GC: the least live data, in regions, of a slice planned and moved by one pause
     // worker (each slice leaves the rest of its last destination region unused).
     uint32_t fullSliceRegions;
@@ -139,6 +143,7 @@ struct Stats
     volatile int64_t mutatorEvacuations; // objects evacuated by the load reference barrier
     volatile int64_t evacuationRaces;    // copies discarded because another thread won
     volatile int64_t freedRegions;       // dead at marking + cset
+    volatile int64_t uncommittedRegions; // free regions returned to the OS
     volatile int64_t precleanedPages;    // dirty pages rescanned during concurrent marking
     volatile int64_t finalMarkPages;     // dirty pages rescanned at final mark
     volatile int64_t concurrentNewObjectBytes; // allocated during marking, traced concurrently
@@ -173,7 +178,7 @@ static void PrintStats()
         "[shenandoah] objects allocated during marking: %lld KB traced concurrently, %lld KB at final mark\n"
         "[shenandoah] evacuated by the mutator: %lld objects, evacuation races: %lld, dirty pages: %lld precleaned, %lld at final mark, allocation stalls: %lld\n"
         "[shenandoah] lrb slow calls: %lld (forwarded: %lld), bulk copies: %lld (fixed refs: %lld), stale roots: %lld\n"
-        "[shenandoah] pauses: %lld, total pause: %lld us, max pause: %lld us\n",
+        "[shenandoah] pauses: %lld, total pause: %lld us, max pause: %lld us, uncommitted regions: %lld\n",
         (long long)g_stats.cycles, (long long)g_stats.concurrentCycles, (long long)g_stats.degeneratedCycles,
         (long long)g_stats.updateRefsPhases, (long long)g_stats.csetRegions,
         (long long)(g_stats.evacuatedBytes / 1024), (long long)g_stats.freedRegions,
@@ -186,7 +191,8 @@ static void PrintStats()
         (long long)g_stats.allocationStalls,
         (long long)g_stats.lrbSlowCalls, (long long)g_stats.lrbForwarded,
         (long long)g_stats.bulkCopies, (long long)g_stats.bulkCopyFixups, (long long)g_stats.staleRoots,
-        (long long)g_stats.pauses, (long long)g_stats.totalPauseUs, (long long)g_stats.maxPauseUs);
+        (long long)g_stats.pauses, (long long)g_stats.totalPauseUs, (long long)g_stats.maxPauseUs,
+        (long long)g_stats.uncommittedRegions);
 }
 
 // Called from GC_Initialize: the EE asks for the barrier requirements before it calls
@@ -214,6 +220,7 @@ static void LoadConfig()
     g_config.concThreads = (uint32_t)min(max((int64_t)0, GetConfig("GCShenConcThreads", 0)), (int64_t)64);
     g_config.evacOOMStress = (uint32_t)min(max((int64_t)0, GetConfig("GCShenEvacOOMStress", 0)), (int64_t)0x7fffffff);
     g_config.pacing = GetConfig("GCShenPacing", 1) != 0;
+    g_config.uncommitDelayMs = GetConfig("GCShenUncommitDelayMs", 5000);
     g_config.fullSliceRegions = (uint32_t)min(max((int64_t)0, GetConfig("GCShenFullSliceRegions", 8)), (int64_t)1 << 20);
     // Megabytes allocated during concurrent marking above which the new objects are marked
     // concurrently (0: always, -1: never).
@@ -239,6 +246,25 @@ const int     MaxNewObjectsRounds = 4;           // see ConcurrentMarkNewObjects
 const size_t  StallBudgetFactor = 4;             // see CheckBudget
 const uint32_t PacingMaxDelayMs = 10;            // see Pace
 const size_t  CardByteShift = 11;
+
+// gc_pause_mode and set_pause_mode_status of the stock GC (gcpriv.h), as GCSettings.LatencyMode
+// and the EE know them.
+const int PauseBatch = 0;
+const int PauseInteractive = 1;
+const int PauseLowLatency = 2;
+const int PauseSustainedLowLatency = 3;
+const int PauseNoGC = 4;
+const int SetPauseModeSuccess = 0;
+const int SetPauseModeNoGC = 1;
+// gc_loh_compaction_mode
+const int32_t LohCompactionDefault = 1;
+const int32_t LohCompactionOnce = 2;
+
+// States of a no GC region.
+const int32_t NoGCNone = 0;
+const int32_t NoGCStarting = 1;     // StartNoGCRegion is collecting / checking the free memory
+const int32_t NoGCActive = 2;
+const int32_t NoGCEnded = 3;        // ended by a cycle: EndNoGCRegion reports how
 const size_t  CardBundleByteShift = 21;
 
 static uint8_t* g_heapStart;
@@ -950,18 +976,18 @@ public:
                        uint32_t* pauseTimePct, bool* isCompaction, bool* isConcurrent,
                        uint64_t* genInfoRaw, uint64_t* pauseInfoRaw, int kind) override;
     uint32_t GetMemoryLoad() override;
-    int GetGcLatencyMode() override { return 1; /* pause_interactive */ }
-    int SetGcLatencyMode(int newLatencyMode) override { return 0; /* set_pause_mode_success */ }
-    int GetLOHCompactionMode() override { return 0; }
-    void SetLOHCompactionMode(int) override {}
+    int GetGcLatencyMode() override;
+    int SetGcLatencyMode(int newLatencyMode) override;
+    int GetLOHCompactionMode() override { return VolatileLoad(&m_lohCompactionMode); }
+    void SetLOHCompactionMode(int newLOHCompactionMode) override { VolatileSet(&m_lohCompactionMode, (int32_t)newLOHCompactionMode); }
     bool RegisterForFullGCNotification(uint32_t, uint32_t) override { return false; }
     bool CancelFullGCNotification() override { return false; }
     int WaitForFullGCApproach(int) override { return wait_full_gc_na; }
     int WaitForFullGCComplete(int) override { return wait_full_gc_na; }
     unsigned WhichGeneration(Object* obj) override { return max_generation; }
     int CollectionCount(int generation, int get_bgc_fgc_count) override;
-    int StartNoGCRegion(uint64_t, bool, uint64_t, bool) override { return start_no_gc_no_memory; }
-    int EndNoGCRegion() override { return end_no_gc_not_in_progress; }
+    int StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC) override;
+    int EndNoGCRegion() override;
     size_t GetTotalBytesInUse() override;
     uint64_t GetTotalAllocatedBytes() override { return VolatileLoad(&m_totalAllocatedBytes); }
     HRESULT GarbageCollect(int generation, bool low_memory_p, int mode) override;
@@ -1042,12 +1068,12 @@ public:
         GCConfig::EnumerateConfigurationValues(context, configurationValueFunc);
     }
     void UpdateFrozenSegment(segment_handle seg, uint8_t* allocated, uint8_t* committed) override;
-    int RefreshMemoryLimit() override { return 0; /* refresh_success */ }
-    enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem*, uint64_t) override
+    int RefreshMemoryLimit() override;
+    enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callbackThreshold) override;
+    FinalizerWorkItem* GetExtraWorkForFinalization() override
     {
-        return not_started;
+        return Interlocked::ExchangePointer(&m_finalizerWork, (FinalizerWorkItem*)nullptr);
     }
-    FinalizerWorkItem* GetExtraWorkForFinalization() override { return nullptr; }
     uint64_t GetGenerationBudget(int) override { return m_budget; }
     size_t GetLOHThreshold() override { return LARGE_OBJECT_SIZE; }
     void DiagWalkHeapWithACHandling(walk_fn fn, void* context, int gen_number, bool walk_large_object_heap_p) override
@@ -1198,13 +1224,13 @@ private:
     Region* m_pinnedRegion = nullptr;
     size_t m_freeHint = 0;
     size_t m_usedRegionCount = 0;
-    size_t m_maxRegions = 0;                     // regions that the commit limit allows
+    volatile size_t m_maxRegions = 0;                    // regions that the commit limit allows
     // Free regions only the GC may take: the evacuation always has somewhere to copy to, and
     // a cycle can always reclaim the regions with the most garbage, even when the mutator
     // filled the heap (otherwise every region could end up partly live and none evacuable).
-    size_t m_mutatorReserve = 0;
-    size_t m_triggerFreeRegions = 0;             // concurrent mode: start a cycle at this many free regions
-    size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
+    volatile size_t m_mutatorReserve = 0;
+    volatile size_t m_triggerFreeRegions = 0;             // concurrent mode: start a cycle at this many free regions
+    volatile size_t m_stallFreeRegions = 0;               // ... and wait for the running one at this many
     uint32_t* m_csetCandidates = nullptr;
     uint32_t* m_nextCompactible = nullptr;       // full GC: index of the next compactible region
     // Full GC: the compactible regions in contiguous index ranges [begin, end) of about the
@@ -1236,6 +1262,7 @@ private:
     SpinLock m_requestLock;
     volatile bool m_cycleRequested = false;      // the budget asks for a concurrent cycle
     uint64_t m_fullRequested = 0;                // tickets of the requests for a full cycle
+    bool m_cycleRunning = false;                 // the control thread took a request (m_requestLock)
     bool m_fullRequestStw = false;               // a pending full cycle request wants a pause
     uint32_t m_fullRequestReason = reason_induced; // gc_reason of the last full cycle request
     // GC events (GCStart_V2 at the first pause of a cycle, GCEnd_V1 at its end)
@@ -1268,6 +1295,21 @@ private:
     bool m_markingActive = false;           // final mark: IsPromoted reads the marking bitmap
     bool m_resolveForwarded = false;        // full GC after an evacuation: marking resolves forwarded objects
     bool m_inFullGC = false;
+    // GCSettings.LargeObjectHeapCompactionMode (gc_loh_compaction_mode of the stock GC):
+    // CompactOnce makes the next blocking GC.Collect a full GC (which compacts the regions of
+    // the large objects that are not humongous), then goes back to the default.
+    volatile int32_t m_lohCompactionMode = LohCompactionDefault;
+    // Full GC: the objects pinned by the roots (sorted when planning).
+    SpinLock m_pinnedLock;
+    uint8_t** m_pinnedObjects = nullptr;
+    uint32_t m_pinnedCount = 0;
+    uint32_t m_pinnedCapacity = 0;
+    bool m_pinnedOverflow = false;          // out of memory for the list: no region with
+                                            // pinned objects is compacted
+    void RecordPinnedObject(uint8_t* o);
+    bool IsPinnedInFullGC(const Region* r, uint8_t* o) const;
+    void PlanSelfCompact(Region* r);
+    void MoveSelfCompact(Region* r);
     size_t m_fullGCCount = 0;
     bool m_writeWatchEnabled = false;
     bool m_haveCset = false;
@@ -1299,6 +1341,75 @@ private:
     uint64_t m_brickEpoch = 1;
     size_t m_lastGCStartTime = 0;
     size_t m_lastGCDuration = 0;
+
+    // GC.GetGCMemoryInfo: the last cycle of each kind (like last_recorded_gc_info of the stock
+    // GC). A cycle started concurrently is a background GC, a stop-the-world one a full
+    // blocking GC; there are no ephemeral GCs. Generation 2 is the regular regions, the large
+    // object heap the humongous ones.
+    struct LastGCInfo
+    {
+        uint64_t index;
+        uint32_t generation;
+        bool concurrent;
+        bool compaction;
+        uint64_t heapSize;
+        uint64_t committed;
+        uint64_t promoted;
+        uint64_t finalizable;
+        uint32_t memoryLoad;
+        double pausePercentage;
+        uint64_t pauseMicros[2];          // the first pause, the other ones
+        uint64_t genSize[total_generation_count][2];   // before, after
+    };
+    LastGCInfo m_lastFullBlockingGC = {};
+    LastGCInfo m_lastBackgroundGC = {};
+    SpinLock m_gcInfoLock;
+    uint64_t m_cyclePauseMicros[2] = {};
+    uint32_t m_cyclePauses = 0;
+    uint64_t m_cycleGenSizeBefore[total_generation_count] = {};
+    int64_t m_lastCycleEndForPauseTicks = 0;
+    size_t m_hardLimit = 0;
+    uint64_t m_physicalMemory = 0;
+    bool m_physicalRestricted = false;           // a container limit
+    void SetCommitLimit(size_t hardLimit);
+    template <typename TFn> int RunWhenNoCycle(TFn fn);
+    void HeapSizesByGeneration(uint64_t* sizes);
+    void UncommitFreeRegions(bool all);
+    // Aggressive or low-memory GC.Collect calls, and the last count served: a cycle that
+    // starts after such a call returns every free region to the OS when it ends.
+    volatile int32_t m_uncommitRequests = 0;
+    // GCSettings.LatencyMode (PauseBatch: the cycles run in a single pause).
+    volatile int32_t m_latencyMode = PauseInteractive;
+    // GC.TryStartNoGCRegion. While a region is active (or starting) the allocation budget
+    // starts no cycle; allocating past the budget of the region (small objects or large
+    // ones, as in the stock GC), or any cycle (an induced one, an allocation failure), ends
+    // it. A registered callback withholds part of the budgets: reaching what is left
+    // schedules the callback on the finalizer thread and gives the withheld part back.
+    SpinLock m_noGCLock;
+    volatile int32_t m_noGCState = NoGCNone;
+    int32_t m_noGCEndStatus = 0;             // NoGCEnded: what EndNoGCRegion returns
+    int32_t m_noGCSavedLatencyMode = PauseInteractive;
+    uint64_t m_noGCStart[2] = {};           // small, large object bytes allocated at the start
+    uint64_t m_noGCBudget[2] = {};          // bytes the region allows
+    volatile uint64_t m_noGCLimit[2] = {};   // the budgets minus what the callback withholds
+    NoGCRegionCallbackFinalizerWorkItem* m_noGCCallback = nullptr;
+    volatile uint64_t m_totalUohAllocatedBytes = 0;
+    FinalizerWorkItem* volatile m_finalizerWork = nullptr;
+    void NoGCAllocated(uint64_t* allocated);
+    bool CheckNoGCRegion();
+    void EndNoGCRegionForCycle(uint32_t gcReason);
+    void EndNoGCRegionLocked(int32_t endStatus);
+    void ScheduleFinalizerWork(FinalizerWorkItem* work);
+    uint64_t NoGCAvailableBytes();
+    int ActivateNoGCRegion(const uint64_t* budget, uint64_t needed);
+    bool NoGCRegionHoldsCycles()
+    {
+        int32_t state = VolatileLoad(&m_noGCState);
+        return (state == NoGCStarting) || (state == NoGCActive);
+    }
+    int32_t m_uncommitServed = 0;
+    int32_t m_cycleUncommitRequests = 0;
+    void RecordGCInfo(bool concurrent);
     int64_t m_totalPauseDuration = 0;
     int64_t m_qpf = 1;
     size_t m_staleRoots = 0;
@@ -1327,6 +1438,134 @@ private:
 };
 
 static Heap* g_heap;
+
+// The physical memory and the heap hard limit, as the stock GC computes them (gc.cpp:
+// compute_hard_limit, compute_memory_settings): GCHeapHardLimit, else the sum of the limits
+// per object heap (the small and large object ones required), else the same as percentages
+// of the memory, else GCHeapHardLimitPercent, else in a container 75% of its memory (at
+// least 20 MB). The object heaps of Shenandoah share their regions: only the sum counts.
+// False if the settings are invalid.
+static bool ComputeMemoryLimits(uint64_t* physical, bool* restricted, size_t* hardLimit)
+{
+    *restricted = false;
+    *physical = GCConfig::GetGCTotalPhysicalMemory();
+    if (*physical == 0)
+    {
+        *physical = GCToOSInterface::GetPhysicalMemoryLimit(restricted);
+    }
+    size_t limit = (size_t)GCConfig::GetGCHeapHardLimit();
+    size_t soh = (size_t)GCConfig::GetGCHeapHardLimitSOH();
+    size_t loh = (size_t)GCConfig::GetGCHeapHardLimitLOH();
+    size_t poh = (size_t)GCConfig::GetGCHeapHardLimitPOH();
+    if ((soh != 0) || (loh != 0) || (poh != 0))
+    {
+        if ((soh == 0) || (loh == 0))
+        {
+            return false;
+        }
+        limit = soh + loh + poh;
+    }
+    else
+    {
+        uint64_t sohPercent = GCConfig::GetGCHeapHardLimitSOHPercent();
+        uint64_t lohPercent = GCConfig::GetGCHeapHardLimitLOHPercent();
+        uint64_t pohPercent = GCConfig::GetGCHeapHardLimitPOHPercent();
+        if ((sohPercent != 0) || (lohPercent != 0) || (pohPercent != 0))
+        {
+            if ((sohPercent == 0) || (sohPercent >= 100) || (lohPercent == 0) || (lohPercent >= 100) ||
+                (pohPercent >= 100) || (sohPercent + lohPercent + pohPercent >= 100))
+            {
+                return false;
+            }
+            limit = (size_t)(*physical * sohPercent / 100) + (size_t)(*physical * lohPercent / 100) +
+                    (size_t)(*physical * pohPercent / 100);
+        }
+    }
+    if (limit == 0)
+    {
+        uint64_t percent = GCConfig::GetGCHeapHardLimitPercent();
+        if ((percent > 0) && (percent < 100))
+        {
+            limit = (size_t)(*physical * percent / 100);
+        }
+    }
+    if ((limit == 0) && *restricted)
+    {
+        limit = (size_t)max((uint64_t)20 * 1024 * 1024, *physical * 75 / 100);
+    }
+    *hardLimit = limit;
+    return true;
+}
+
+// Runs fn when no cycle runs or is requested (a request made before: by the budget, an
+// allocation failure, GC.Collect), and returns its result. A cycle may start right after.
+template <typename TFn>
+int Heap::RunWhenNoCycle(TFn fn)
+{
+    while (true)
+    {
+        uint64_t completed = VolatileLoad(&m_cyclesCompleted);
+        if (UseControlThread())
+        {
+            SpinLockHolder holder(&m_requestLock);
+            if (!m_cycleRunning && !m_cycleRequested && (m_fullRequested == m_fullCompleted))
+            {
+                return fn();
+            }
+        }
+        else
+        {
+            // Inline cycles run under the GC lock.
+            SpinLockHolder holder(&m_gcLock, /* allowSuspension */ true);
+            return fn();
+        }
+        WaitForCycles([&]() { return VolatileLoad(&m_cyclesCompleted) != completed; });
+    }
+}
+
+// The limits that follow from the hard limit (heap lock held, or initialization).
+void Heap::SetCommitLimit(size_t hardLimit)
+{
+    m_hardLimit = hardLimit;
+    m_commitLimit = (hardLimit != 0) ? hardLimit : (size_t)m_physicalMemory;
+    m_commitLimit = max(m_commitLimit, 4 * RegionSize);
+    size_t maxRegions = min(g_regionCount, m_commitLimit / RegionSize);
+    VolatileSet(&m_mutatorReserve, min(max((size_t)3, maxRegions / 20), maxRegions / 4));
+    VolatileSet(&m_triggerFreeRegions, m_mutatorReserve + maxRegions / 4);
+    VolatileSet(&m_stallFreeRegions, m_mutatorReserve + max((size_t)1, maxRegions / 16));
+    VolatileSet(&m_maxRegions, maxRegions);
+}
+
+// GC.RefreshMemoryLimit: the hard limit again from the settings (AppContext.SetData can
+// change them) and the memory of the container. Between cycles (a cycle sizes its evacuation
+// with the limits); a limit below the committed memory is refused, as in the stock GC.
+int Heap::RefreshMemoryLimit()
+{
+    if (GCConfig::GetGCTotalPhysicalMemory() != 0)
+    {
+        return refresh_success;
+    }
+    GCConfig::RefreshHeapHardLimitSettings();
+    return RunWhenNoCycle([&]()
+    {
+        uint64_t physical;
+        bool restricted;
+        size_t hardLimit;
+        if (!ComputeMemoryLimits(&physical, &restricted, &hardLimit))
+        {
+            return (int)refresh_hard_limit_invalid;
+        }
+        SpinLockHolder holder(&m_heapLock);
+        if ((hardLimit != 0) && (hardLimit < m_committedBytes))
+        {
+            return (int)refresh_hard_limit_too_low;
+        }
+        m_physicalMemory = physical;
+        m_physicalRestricted = restricted;
+        SetCommitLimit(hardLimit);
+        return (int)refresh_success;
+    });
+}
 
 //------------------------------------------------------------------------------------------
 // Initialization
@@ -1357,8 +1596,17 @@ HRESULT Heap::Initialize()
         }
     }
 
+    // As the stock GC: the batch latency mode without concurrent collections.
+    m_latencyMode = g_config.concurrent ? PauseInteractive : PauseBatch;
+
     // Reserve the heap range.
-    uint64_t physical = GCToOSInterface::GetPhysicalMemoryLimit();
+    size_t hardLimit;
+    if (!ComputeMemoryLimits(&m_physicalMemory, &m_physicalRestricted, &hardLimit))
+    {
+        GCToEEInterface::LogErrorToHost("Shenandoah GC: invalid heap hard limit settings");
+        return E_FAIL;
+    }
+    uint64_t physical = m_physicalMemory;
     size_t reserve = (size_t)GCConfig::GetGCRegionRange();
     if (reserve == 0)
     {
@@ -1366,9 +1614,6 @@ HRESULT Heap::Initialize()
     }
     reserve = (reserve + RegionSize - 1) & ~(RegionSize - 1);
 
-    size_t hardLimit = (size_t)GCConfig::GetGCHeapHardLimit();
-    m_commitLimit = (hardLimit != 0) ? hardLimit : (size_t)physical;
-    m_commitLimit = max(m_commitLimit, 4 * RegionSize);
 
     uint8_t* heap = (uint8_t*)GCToOSInterface::VirtualReserve(reserve, RegionSize, 0);
     if (heap == nullptr)
@@ -1409,10 +1654,7 @@ HRESULT Heap::Initialize()
         return E_OUTOFMEMORY;
     }
 
-    m_maxRegions = min(g_regionCount, m_commitLimit / RegionSize);
-    m_mutatorReserve = min(max((size_t)3, m_maxRegions / 20), m_maxRegions / 4);
-    m_triggerFreeRegions = m_mutatorReserve + m_maxRegions / 4;
-    m_stallFreeRegions = m_mutatorReserve + max((size_t)1, m_maxRegions / 16);
+    SetCommitLimit(hardLimit);
 
     m_evacReserve = new (nothrow) Region*[g_regionCount];
     m_csetCandidates = new (nothrow) uint32_t[g_regionCount];
@@ -1685,6 +1927,7 @@ void Heap::FreeRegion(Region* r)
     InitRegionForUse(r, RegionKind::Free, r->start);
     r->everUsed = true;
     r->bitmapsDirty = true;
+    r->freedTicks = m_pauseStart;
     m_usedRegionCount--;
     g_stats.freedRegions++;
     size_t index = (size_t)(r - g_regions);
@@ -1698,11 +1941,62 @@ void Heap::FreeRegion(Region* r)
 void Heap::ReleaseUnusedRegion(Region* r)
 {
     InitRegionForUse(r, RegionKind::Free, r->start);
+    r->freedTicks = m_pauseStart;
     m_usedRegionCount--;
     size_t index = (size_t)(r - g_regions);
     if (index < m_freeHint)
     {
         m_freeHint = index;
+    }
+}
+
+// Returns free regions to the OS: all of them, or those freed at least uncommitDelayMs ago.
+// Not during a cycle (the concurrent reset clears the bitmaps of free regions); the mutators
+// may take free regions meanwhile, so each region is checked and decommitted under the heap
+// lock. Memory committed again later reads as zero (everUsed false, clean bitmaps).
+void Heap::UncommitFreeRegions(bool all)
+{
+    if (!all && (g_config.uncommitDelayMs < 0))
+    {
+        return;
+    }
+    int64_t freedBefore = INT64_MAX;
+    if (!all)
+    {
+        int64_t now = GCToOSInterface::QueryPerformanceCounter();
+        freedBefore = now - g_config.uncommitDelayMs * GCToOSInterface::QueryPerformanceFrequency() / 1000;
+    }
+    size_t count = 0;
+    uint8_t* writeWatch = g_config.concurrent ? SoftwareWriteWatch::GetTable() : nullptr;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        if ((KindOf(r) != RegionKind::Free) || !r->committed || (r->freedTicks > freedBefore))
+        {
+            continue;
+        }
+        SpinLockHolder holder(&m_heapLock);
+        if ((r->kind != RegionKind::Free) || !r->committed)
+        {
+            continue;
+        }
+        GCToOSInterface::VirtualDecommit(r->start, RegionSize);
+        GCToOSInterface::VirtualDecommit(RegionBitmap(g_completeBitmap, r), BitmapWordsPerRegion * sizeof(uint64_t));
+        GCToOSInterface::VirtualDecommit(RegionBitmap(g_markingBitmap, r), BitmapWordsPerRegion * sizeof(uint64_t));
+        if (writeWatch != nullptr)
+        {
+            memset(&writeWatch[(size_t)r->start >> SOFTWARE_WRITE_WATCH_AddressToTableByteIndexShift], 0,
+                   RegionSize >> SOFTWARE_WRITE_WATCH_AddressToTableByteIndexShift);
+        }
+        r->committed = false;
+        r->everUsed = false;
+        r->bitmapsDirty = false;
+        m_committedBytes -= RegionSize;
+        count++;
+    }
+    if (count != 0)
+    {
+        g_stats.uncommittedRegions += count;
     }
 }
 
@@ -1838,6 +2132,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
     uint8_t* zeroStart = nullptr;
     size_t zeroSize = 0;
     size_t accounted = 0;
+    bool uoh = false;            // counts against the large object budget of a no GC region
 
     {
         SpinLockHolder holder(&m_heapLock);
@@ -1859,6 +2154,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
                 obj = r->start + ObjHeaderSize;
                 acontext->alloc_bytes_uoh += (int64_t)size;
                 accounted = size;
+                uoh = true;
             }
         }
         else if ((flags & GC_ALLOC_PINNED_OBJECT_HEAP) != 0)
@@ -1871,6 +2167,7 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
                 zeroSize = size;
                 acontext->alloc_bytes_uoh += (int64_t)size;
                 accounted = size;
+                uoh = true;
             }
         }
         else if (((flags & GC_ALLOC_LARGE_OBJECT_HEAP) != 0) || (size >= DirectAllocThreshold))
@@ -1881,7 +2178,8 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
                 zeroRegion = m_mutatorRegion;
                 zeroStart = obj - ObjHeaderSize;
                 zeroSize = size;
-                if ((flags & GC_ALLOC_LARGE_OBJECT_HEAP) != 0)
+                uoh = (flags & GC_ALLOC_LARGE_OBJECT_HEAP) != 0;
+                if (uoh)
                     acontext->alloc_bytes_uoh += (int64_t)size;
                 else
                     acontext->alloc_bytes += (int64_t)size;
@@ -1917,6 +2215,10 @@ uint8_t* Heap::TryAllocate(gc_alloc_context* acontext, size_t size, uint32_t fla
 
     Interlocked::ExchangeAdd64((int64_t*)&m_totalAllocatedBytes, (int64_t)accounted);
     Interlocked::ExchangeAdd64((int64_t*)&m_allocatedSinceCycle, (int64_t)accounted);
+    if (uoh)
+    {
+        Interlocked::ExchangeAdd64((int64_t*)&m_totalUohAllocatedBytes, (int64_t)accounted);
+    }
     return obj;
 }
 
@@ -1936,6 +2238,18 @@ Object* Heap::Alloc(gc_alloc_context* acontext, size_t size, uint32_t flags)
             return nullptr;
         }
         return (Object*)obj;
+    }
+
+    // A thread whose only safepoints are its allocations (a loop of large allocations: no
+    // call returns, no fully interruptible code) lets a pending suspension proceed here, as in
+    // the allocation locks of the stock GC (WaitLongerNoInstru). Otherwise the pause of a
+    // cycle waits until the thread calls out of managed code (seconds in GC tests).
+    if (VolatileLoad(&g_fSuspensionPending) > 0)
+    {
+        if (GCToEEInterface::EnablePreemptiveGC())
+        {
+            GCToEEInterface::DisablePreemptiveGC();
+        }
     }
 
     // Start a cycle when the budget is spent (or wait for the running one).
@@ -2361,7 +2675,16 @@ HRESULT Heap::GarbageCollect(int generation, bool low_memory_p, int mode)
     // GC.Collect(..., compacting: true), GCCollectionMode.Aggressive and low memory: a full
     // GC, which also compacts the regions that are not worth evacuating.
     bool compact = low_memory_p || ((mode & (collection_compacting | collection_aggressive)) != 0);
+    if ((VolatileLoad(&m_lohCompactionMode) == LohCompactionOnce) && ((mode & collection_non_blocking) == 0))
+    {
+        compact = true;
+    }
     uint32_t gcReason = low_memory_p ? reason_lowmemory : (compact ? reason_induced_compacting : reason_induced);
+    if (low_memory_p || ((mode & collection_aggressive) != 0))
+    {
+        // Returns every free region to the OS at the end of the cycle.
+        Interlocked::Increment(&m_uncommitRequests);
+    }
     if (!UseControlThread())
     {
         CollectInline(compact ? CollectReason::Compact : CollectReason::Induced, gcReason);
@@ -2369,6 +2692,289 @@ HRESULT Heap::GarbageCollect(int generation, bool low_memory_p, int mode)
     }
     RequestFullCycle(/* stw */ compact || !g_config.inducedConcurrent, compact, gcReason);
     return S_OK;
+}
+
+//------------------------------------------------------------------------------------------
+// Latency modes and no GC regions
+//------------------------------------------------------------------------------------------
+
+int Heap::GetGcLatencyMode()
+{
+    int32_t state = VolatileLoad(&m_noGCState);
+    return ((state == NoGCStarting) || (state == NoGCActive)) ? PauseNoGC : VolatileLoad(&m_latencyMode);
+}
+
+// As the stock workstation GC: low latency is accepted, sustained low latency only with the
+// concurrent mode, and no mode changes during a no GC region. Batch makes the cycles run in a
+// single pause; the low latency modes run them as the interactive mode does (concurrently).
+int Heap::SetGcLatencyMode(int newLatencyMode)
+{
+    SpinLockHolder holder(&m_noGCLock);
+    int32_t state = m_noGCState;
+    if ((state == NoGCStarting) || (state == NoGCActive))
+    {
+        return SetPauseModeNoGC;
+    }
+    if ((newLatencyMode == PauseSustainedLowLatency) && !g_config.concurrent)
+    {
+        return SetPauseModeSuccess;
+    }
+    if ((newLatencyMode >= PauseBatch) && (newLatencyMode <= PauseSustainedLowLatency))
+    {
+        VolatileSet(&m_latencyMode, (int32_t)newLatencyMode);
+    }
+    return SetPauseModeSuccess;
+}
+
+// The small and large object bytes allocated so far.
+void Heap::NoGCAllocated(uint64_t* allocated)
+{
+    // The total is added to first (TryAllocate): read it last, so it is not below the large.
+    uint64_t large = VolatileLoad(&m_totalUohAllocatedBytes);
+    uint64_t total = VolatileLoad(&m_totalAllocatedBytes);
+    allocated[0] = total - large;
+    allocated[1] = large;
+}
+
+// The free memory a no GC region can allocate in: the free regions except the evacuation
+// reserve (a region not committed yet counts: the commit limit is in m_maxRegions).
+uint64_t Heap::NoGCAvailableBytes()
+{
+    SpinLockHolder holder(&m_heapLock);
+    size_t free = FreeRegionCount();
+    return (free > m_mutatorReserve) ? (uint64_t)(free - m_mutatorReserve) * RegionSize : 0;
+}
+
+int Heap::StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC)
+{
+    // The budgets, as in the stock GC: without the large object size, each of them is the
+    // total; 5% more for the allocation contexts.
+    uint64_t budget[2];
+    budget[0] = lohSizeKnown ? totalSize - lohSize : totalSize;
+    budget[1] = lohSizeKnown ? lohSize : totalSize;
+    // The memory needed: a large object can take twice its size (a humongous one of just over
+    // half a region gets a whole region; one below that ends regions with a gap), and the
+    // regions of the allocations in progress may be nearly full.
+    const uint64_t maxBytes = (uint64_t)m_maxRegions * RegionSize;
+    if ((budget[0] > maxBytes) || (budget[1] > maxBytes))
+    {
+        return start_no_gc_too_large;
+    }
+    budget[0] += budget[0] / 20;
+    budget[1] += budget[1] / 20;
+    uint64_t needed = budget[0] + 2 * budget[1] + 2 * RegionSize;
+    if (needed > maxBytes)
+    {
+        return start_no_gc_too_large;
+    }
+
+    {
+        SpinLockHolder holder(&m_noGCLock);
+        if ((m_noGCState == NoGCStarting) || (m_noGCState == NoGCActive))
+        {
+            return start_no_gc_in_progress;
+        }
+        m_noGCSavedLatencyMode = m_latencyMode;
+        m_noGCCallback = nullptr;
+        // From now on the allocation budget starts no cycle.
+        VolatileSet(&m_noGCState, NoGCStarting);
+    }
+
+    if (!disallowFullBlockingGC)
+    {
+        // A full cycle in a pause first, as the stock GC does a full blocking GC.
+        if (!UseControlThread())
+        {
+            CollectInline(CollectReason::Induced, reason_induced);
+        }
+        else
+        {
+            RequestFullCycle(/* stw */ true, /* compact */ false, reason_induced);
+        }
+    }
+
+    // The region becomes active when no cycle runs or is requested: a cycle that starts
+    // later ends it. Otherwise only the memory left free by the cycles so far counts.
+    return RunWhenNoCycle([&]() { return ActivateNoGCRegion(budget, needed); });
+}
+
+// StartNoGCRegion, when no cycle runs: the region becomes active if the free memory is enough.
+int Heap::ActivateNoGCRegion(const uint64_t* budget, uint64_t needed)
+{
+    SpinLockHolder holder(&m_noGCLock);
+    assert(m_noGCState == NoGCStarting);
+    if (NoGCAvailableBytes() < needed)
+    {
+        VolatileSet(&m_noGCState, NoGCNone);
+        return start_no_gc_no_memory;
+    }
+    NoGCAllocated(m_noGCStart);
+    for (int i = 0; i < 2; i++)
+    {
+        m_noGCBudget[i] = budget[i];
+        VolatileSet(&m_noGCLimit[i], budget[i]);
+    }
+    VolatileSet(&m_noGCState, NoGCActive);
+    return start_no_gc_success;
+}
+
+// m_noGCLock held. Ends the region (the callback, if any, is scheduled as abandoned: the
+// finalizer thread then only frees it).
+void Heap::EndNoGCRegionLocked(int32_t endStatus)
+{
+    VolatileSet(&m_latencyMode, m_noGCSavedLatencyMode);
+    if (m_noGCCallback != nullptr)
+    {
+        m_noGCCallback->abandoned = true;
+        m_noGCCallback->scheduled = true;
+        ScheduleFinalizerWork(m_noGCCallback);
+        m_noGCCallback = nullptr;
+    }
+    m_noGCEndStatus = endStatus;
+    VolatileSet(&m_noGCState, (endStatus == end_no_gc_success) ? NoGCNone : NoGCEnded);
+}
+
+int Heap::EndNoGCRegion()
+{
+    SpinLockHolder holder(&m_noGCLock);
+    int32_t state = m_noGCState;
+    if (state == NoGCEnded)
+    {
+        VolatileSet(&m_noGCState, NoGCNone);
+        return m_noGCEndStatus;
+    }
+    if (state != NoGCActive)
+    {
+        return end_no_gc_not_in_progress;
+    }
+    EndNoGCRegionLocked(end_no_gc_success);
+    return end_no_gc_success;
+}
+
+// The callback runs on the finalizer thread once the region has allocated callbackThreshold
+// bytes (the stock GC: the part of the two budgets above it is withheld, in proportion to
+// them; when one of them runs out the callback is scheduled and the withheld bytes come back).
+enable_no_gc_region_callback_status Heap::EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callbackThreshold)
+{
+    SpinLockHolder holder(&m_noGCLock);
+    if (m_noGCState != NoGCActive)
+    {
+        return not_started;
+    }
+    if (m_noGCCallback != nullptr)
+    {
+        return already_registered;
+    }
+    uint64_t total = m_noGCBudget[0] + m_noGCBudget[1];
+    if (total < callbackThreshold)
+    {
+        return insufficient_budget;
+    }
+    uint64_t withheldTotal = total - callbackThreshold;
+    uint64_t withheld[2];
+    withheld[0] = max((uint64_t)((double)m_noGCBudget[0] / (double)total * (double)withheldTotal), (uint64_t)1);
+    withheld[1] = (uint64_t)((double)m_noGCBudget[1] / (double)total * (double)withheldTotal);
+    uint64_t allocated[2];
+    NoGCAllocated(allocated);
+    for (int i = 0; i < 2; i++)
+    {
+        uint64_t used = allocated[i] - m_noGCStart[i];
+        uint64_t left = (m_noGCLimit[i] > used) ? m_noGCLimit[i] - used : 0;
+        if (left <= withheld[i])
+        {
+            return insufficient_budget;
+        }
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        VolatileSet(&m_noGCLimit[i], m_noGCLimit[i] - withheld[i]);
+    }
+    m_noGCCallback = callback;
+    return succeed;
+}
+
+// CheckBudget, while a no GC region is starting or active (or ended): true if the budget is
+// not to start a cycle. A region whose budget ran out schedules its callback or ends.
+bool Heap::CheckNoGCRegion()
+{
+    int32_t state = VolatileLoad(&m_noGCState);
+    if (state == NoGCStarting)
+    {
+        return true;
+    }
+    if (state != NoGCActive)
+    {
+        return false;
+    }
+    uint64_t allocated[2];
+    NoGCAllocated(allocated);
+    if ((allocated[0] - m_noGCStart[0] < VolatileLoad(&m_noGCLimit[0])) &&
+        (allocated[1] - m_noGCStart[1] < VolatileLoad(&m_noGCLimit[1])))
+    {
+        return true;
+    }
+    SpinLockHolder holder(&m_noGCLock);
+    if (m_noGCState != NoGCActive)
+    {
+        return m_noGCState == NoGCStarting;
+    }
+    NoGCAllocated(allocated);
+    if ((allocated[0] - m_noGCStart[0] < m_noGCLimit[0]) && (allocated[1] - m_noGCStart[1] < m_noGCLimit[1]))
+    {
+        return true;
+    }
+    if ((m_noGCCallback != nullptr) && ((m_noGCLimit[0] != m_noGCBudget[0]) || (m_noGCLimit[1] != m_noGCBudget[1])))
+    {
+        // The callback threshold: the withheld budget comes back.
+        VolatileSet(&m_noGCLimit[0], m_noGCBudget[0]);
+        VolatileSet(&m_noGCLimit[1], m_noGCBudget[1]);
+        m_noGCCallback->abandoned = false;
+        m_noGCCallback->scheduled = true;
+        ScheduleFinalizerWork(m_noGCCallback);
+        m_noGCCallback = nullptr;
+        if ((allocated[0] - m_noGCStart[0] < m_noGCLimit[0]) && (allocated[1] - m_noGCStart[1] < m_noGCLimit[1]))
+        {
+            return true;
+        }
+    }
+    // Allocated more than the region allows: it ends, and the budget may start a cycle.
+    EndNoGCRegionLocked(end_no_gc_alloc_exceeded);
+    return false;
+}
+
+// When a cycle starts: it ends an active no GC region.
+void Heap::EndNoGCRegionForCycle(uint32_t gcReason)
+{
+    if (VolatileLoad(&m_noGCState) != NoGCActive)
+    {
+        return;
+    }
+    SpinLockHolder holder(&m_noGCLock);
+    if (m_noGCState != NoGCActive)
+    {
+        return;
+    }
+    bool induced = (gcReason == reason_induced) || (gcReason == reason_induced_noforce) ||
+                   (gcReason == reason_induced_compacting) || (gcReason == reason_induced_aggressive) ||
+                   (gcReason == reason_lowmemory) || (gcReason == reason_lowmemory_blocking) ||
+                   (gcReason == reason_lowmemory_host) || (gcReason == reason_lowmemory_host_blocking);
+    EndNoGCRegionLocked(induced ? end_no_gc_induced : end_no_gc_alloc_exceeded);
+}
+
+// Work for the finalizer thread (GetExtraWorkForFinalization).
+void Heap::ScheduleFinalizerWork(FinalizerWorkItem* work)
+{
+    FinalizerWorkItem* prev;
+    do
+    {
+        prev = VolatileLoad(&m_finalizerWork);
+        work->next = prev;
+    }
+    while (Interlocked::CompareExchangePointer(&m_finalizerWork, work, prev) != prev);
+    if (prev == nullptr)
+    {
+        GCToEEInterface::EnableFinalization(true);
+    }
 }
 
 uint32_t Heap::WaitUntilGCComplete(bool bConsiderGCStart)
@@ -2408,6 +3014,11 @@ bool Heap::EnsureControlThread()
 // Alloc, before it takes a new chunk or region.
 void Heap::CheckBudget()
 {
+    if ((VolatileLoad(&m_noGCState) != NoGCNone) && CheckNoGCRegion())
+    {
+        // A no GC region is starting or has budget left.
+        return;
+    }
     bool budgetSpent = VolatileLoad(&m_allocatedSinceCycle) >= m_budget;
     if (!g_config.concurrent)
     {
@@ -2726,7 +3337,13 @@ void Heap::ControlThreadLoop()
 {
     while (true)
     {
-        m_controlEvent.Wait(g_config.continuous ? 1 : INFINITE, FALSE);
+        // Wakes up every second to return the regions freed long ago to the OS.
+        uint32_t status = m_controlEvent.Wait(g_config.continuous ? 1 : 1000, FALSE);
+        if ((status != WAIT_OBJECT_0) && !g_config.continuous)
+        {
+            UncommitFreeRegions(/* all */ false);
+            continue;
+        }
         while (true)
         {
             uint64_t target;
@@ -2741,21 +3358,27 @@ void Heap::ControlThreadLoop()
                 full = m_fullRequestCompact || g_config.fullGC;
                 induced = (target != m_fullCompleted);
                 gcReason = induced ? m_fullRequestReason : reason_alloc_soh;
-                if (!induced && !m_cycleRequested && !g_config.continuous)
+                // The continuous mode (a test setting) waits while a no GC region starts or is
+                // active; requested cycles run (and end the region).
+                bool continuous = g_config.continuous && !NoGCRegionHoldsCycles();
+                if (!induced && !m_cycleRequested && !continuous)
                 {
                     break;
                 }
+                m_cycleRunning = true;
                 m_fullRequestStw = false;
                 m_fullRequestCompact = false;
                 VolatileSet(&m_cycleRequested, false);
                 VolatileSet(&m_degenerateRequested, false);
             }
 
-            // The marking of this cycle starts after every request up to 'target'.
-            RunCycle(stw || full, induced, full, gcReason);
+            // The marking of this cycle starts after every request up to 'target'. The batch
+            // latency mode runs every cycle in a pause.
+            RunCycle(stw || full || (VolatileLoad(&m_latencyMode) == PauseBatch), induced, full, gcReason);
 
             {
                 SpinLockHolder holder(&m_requestLock);
+                m_cycleRunning = false;
                 VolatileSet(&m_fullCompleted, target);
                 VolatileSet(&m_cyclesCompleted, m_cyclesCompleted + 1);
             }
@@ -2791,6 +3414,12 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     }
     Trace(full ? "start (full gc)" : (stw ? "start (stop-the-world)" : "start (concurrent)"));
     RecordCycleStart();
+    m_cyclePauseMicros[0] = 0;
+    m_cyclePauseMicros[1] = 0;
+    m_cyclePauses = 0;
+    HeapSizesByGeneration(m_cycleGenSizeBefore);
+    m_cycleUncommitRequests = VolatileLoad(&m_uncommitRequests);
+    EndNoGCRegionForCycle(gcReason);
 
     if (full)
     {
@@ -2853,6 +3482,13 @@ void Heap::RunCycle(bool stw, bool induced, bool full, uint32_t gcReason)
     {
         ResumeAfterPause();
     }
+    // After a cycle requested by an aggressive GC.Collect: the free regions now include
+    // what it freed. Before the cycle counts as completed, so the caller sees the memory
+    // returned.
+    bool uncommitAll = (m_cycleUncommitRequests != m_uncommitServed);
+    m_uncommitServed = m_cycleUncommitRequests;
+    UncommitFreeRegions(uncommitAll);
+    RecordGCInfo(/* concurrent */ !stw);
     VolatileSet(&m_cycleActive, false);
     Trace("end");
 }
@@ -2961,6 +3597,8 @@ void Heap::ResumeAfterPause()
     m_lastGCDuration = (size_t)(pauseTicks * 1000 / m_qpf);
     m_pauseCount++;
     int64_t pauseUs = pauseTicks * 1000000 / m_qpf;
+    m_cyclePauseMicros[(m_cyclePauses == 0) ? 0 : 1] += (uint64_t)pauseUs;
+    m_cyclePauses++;
     g_stats.pauses++;
     g_stats.totalPauseUs += pauseUs;
     if (pauseUs > g_stats.maxPauseUs)
@@ -3725,6 +4363,10 @@ void Heap::PromoteCallback(Object** ppObject, ScanContext* sc, uint32_t flags)
     if ((flags & GC_CALL_PINNED) != 0)
     {
         RegionOf(o)->pinnedThisCycle = true;
+        if (g_heap->m_inFullGC)
+        {
+            g_heap->RecordPinnedObject(o);
+        }
     }
     g_heap->MarkObject(o, &g_heap->m_markStack);
 }
@@ -4411,6 +5053,8 @@ void Heap::FullCollect(bool standalone)
         r->isAllocRegion = (r == m_pinnedRegion);
         r->needsCoalesce = false;
         r->needsUpdate = false;
+        // Pinned by the roots of this collection (RecordPinnedObject).
+        r->pinnedThisCycle = false;
         if (kind != RegionKind::HumongousCont)
         {
             r->markTams = r->top;
@@ -4424,6 +5068,8 @@ void Heap::FullCollect(bool standalone)
 
     m_markedBytes = 0;
     m_foundFinalizers = false;
+    m_pinnedCount = 0;
+    m_pinnedOverflow = false;
     m_resolveForwarded = forwarded;
     CompleteMarking(/* concurrentMarking */ false);
     m_resolveForwarded = false;
@@ -4449,6 +5095,10 @@ void Heap::FullCollect(bool standalone)
     m_enableFinalization |= m_foundFinalizers;
     m_inFullGC = false;
     m_brickEpoch++;
+    if (VolatileLoad(&m_lohCompactionMode) == LohCompactionOnce)
+    {
+        VolatileSet(&m_lohCompactionMode, LohCompactionDefault);
+    }
     VolatileSet(&m_fullGCCount, m_fullGCCount + 1);
 
     EndCycle();
@@ -4468,17 +5118,55 @@ void Heap::ResolveForwardedRoots()
 void Heap::PlanCompaction()
 {
     // The compactible regions, and for each region the next compactible one.
+    // The pinned objects in address order, and those of each region. The objects of a
+    // region with pinned objects slide within the region only (its pinned objects stay).
+    qsort(m_pinnedObjects, m_pinnedCount, sizeof(uint8_t*), [](const void* a, const void* b)
+    {
+        uint8_t* x = *(uint8_t* const*)a;
+        uint8_t* y = *(uint8_t* const*)b;
+        return (x < y) ? -1 : ((x > y) ? 1 : 0);
+    });
+    uint32_t unique = 0;
+    for (uint32_t j = 0; j < m_pinnedCount; j++)
+    {
+        if ((unique == 0) || (m_pinnedObjects[unique - 1] != m_pinnedObjects[j]))
+        {
+            m_pinnedObjects[unique++] = m_pinnedObjects[j];
+        }
+    }
+    m_pinnedCount = unique;
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        g_regions[i].pinBegin = 0;
+        g_regions[i].pinEnd = 0;
+    }
+    for (uint32_t j = 0; j < m_pinnedCount; j++)
+    {
+        Region* r = RegionOf(m_pinnedObjects[j]);
+        if ((j == 0) || (RegionOf(m_pinnedObjects[j - 1]) != r))
+        {
+            r->pinBegin = j;
+        }
+        r->pinEnd = j + 1;
+    }
+
+    // The compactible regions, and for each region the next one that other regions compact
+    // into (not one with pinned objects).
     uint32_t next = UINT32_MAX;
     size_t totalLive = 0;
     for (size_t i = g_regionCount; i-- > 0; )
     {
         Region* r = &g_regions[i];
-        r->compactible = (r->kind == RegionKind::Regular) && !r->pinnedThisCycle;
+        r->compactible = (r->kind == RegionKind::Regular) && (!r->pinnedThisCycle || !m_pinnedOverflow);
+        r->selfCompact = r->compactible && r->pinnedThisCycle;
         r->compactTop = r->start;
         m_nextCompactible[i] = next;
         if (r->compactible)
         {
-            next = (uint32_t)i;
+            if (!r->selfCompact)
+            {
+                next = (uint32_t)i;
+            }
             totalLive += r->liveBytes;
         }
     }
@@ -4557,6 +5245,11 @@ void Heap::PlanCompactSlice(uint32_t begin, uint32_t end)
         {
             continue;
         }
+        if (r->selfCompact)
+        {
+            PlanSelfCompact(r);
+            continue;
+        }
         if (dest == nullptr)
         {
             dest = r;
@@ -4592,6 +5285,111 @@ void Heap::PlanCompactSlice(uint32_t begin, uint32_t end)
     }
 }
 
+// Full GC, root scanning: an object pinned by a root (any thread).
+void Heap::RecordPinnedObject(uint8_t* o)
+{
+    SpinLockHolder holder(&m_pinnedLock);
+    if (m_pinnedCount == m_pinnedCapacity)
+    {
+        uint32_t capacity = max((uint32_t)256, m_pinnedCapacity * 2);
+        uint8_t** list = new (nothrow) uint8_t*[capacity];
+        if (list == nullptr)
+        {
+            m_pinnedOverflow = true;
+            return;
+        }
+        if (m_pinnedCount != 0)
+        {
+            memcpy(list, m_pinnedObjects, m_pinnedCount * sizeof(uint8_t*));
+        }
+        delete[] m_pinnedObjects;
+        m_pinnedObjects = list;
+        m_pinnedCapacity = capacity;
+    }
+    m_pinnedObjects[m_pinnedCount++] = o;
+}
+
+// Full GC, after planning: is the object one of the pinned objects of its region?
+bool Heap::IsPinnedInFullGC(const Region* r, uint8_t* o) const
+{
+    uint32_t lo = r->pinBegin;
+    uint32_t hi = r->pinEnd;
+    while (lo < hi)
+    {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (m_pinnedObjects[mid] < o)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return (lo < r->pinEnd) && (m_pinnedObjects[lo] == o);
+}
+
+// The plan of a compactible region with pinned objects: the objects between two pinned ones
+// (or the region start) slide towards the start of that range, the pinned ones stay. An
+// object never leaves its range: the range held all of its live objects. The space left
+// before a pinned object becomes a free object; it is made of the dead objects of the range,
+// so it is empty or large enough for one.
+void Heap::PlanSelfCompact(Region* r)
+{
+    uint8_t* cursor = r->start;
+    size_t lastBlock = SIZE_MAX;
+    ForEachMarkedObject(g_markingBitmap, r, [&](uint8_t* o)
+    {
+        uint8_t* header = o - ObjHeaderSize;
+        if (IsPinnedInFullGC(r, o))
+        {
+            size_t gap = (size_t)(header - cursor);
+            if ((gap != 0) && (gap < MinObjectSize))
+            {
+                FatalError("Shenandoah GC: full GC left a gap too small for a free object");
+            }
+            cursor = header;
+        }
+        size_t block = (size_t)(o - g_heapStart) >> BlockShift;
+        if (block != lastBlock)
+        {
+            g_completeBitmap[block] = (uint64_t)(uintptr_t)cursor;
+            lastBlock = block;
+        }
+        cursor += ObjectSize(o);
+    });
+    r->compactTop = cursor;
+}
+
+// Moves the objects of a region planned by PlanSelfCompact (the same walk), in address order:
+// every object moved before one ends at or before its new address.
+void Heap::MoveSelfCompact(Region* r)
+{
+    uint8_t* cursor = r->start;
+    int64_t moved = 0;
+    ForEachMarkedObject(g_markingBitmap, r, [&](uint8_t* o)
+    {
+        size_t size = ObjectSize(o);
+        uint8_t* header = o - ObjHeaderSize;
+        if (IsPinnedInFullGC(r, o))
+        {
+            if (header != cursor)
+            {
+                MakeFreeObject(cursor, (size_t)(header - cursor));
+            }
+            cursor = header;
+        }
+        else if (cursor != header)
+        {
+            memmove(cursor, header, size);
+            moved += (int64_t)size;
+        }
+        AtomicSetMark(g_completeBitmap, cursor + ObjHeaderSize);
+        cursor += size;
+    });
+    if (cursor != r->compactTop)
+    {
+        FatalError("Shenandoah GC: full GC moved objects differently than planned");
+    }
+    Interlocked::ExchangeAdd64(&g_stats.compactedBytes, moved);
+}
+
 // Full GC, before the objects move: the new address of a live object.
 uint8_t* Heap::CompactedAddress(uint8_t* o)
 {
@@ -4605,13 +5403,27 @@ uint8_t* Heap::CompactedAddress(uint8_t* o)
         fprintf(stderr, "[shenandoah] full gc: reference to unmarked %p\n", (void*)o);
         FatalError("Shenandoah GC: full GC found a reference to a dead object");
     }
-    // From the first live object of the block, whose new address the plan recorded, follow
-    // the plan: consecutive objects, except that an object that does not fit in the rest of
-    // its destination region goes to the start of the next compactible region.
     size_t block = (size_t)(o - g_heapStart) >> BlockShift;
     uint8_t* limit = o + ObjectAlignment;
     uint8_t* x = FindNextMarked(g_markingBitmap, r, g_heapStart + (block << BlockShift), limit);
     uint8_t* cursor = (uint8_t*)(uintptr_t)g_completeBitmap[block];
+    if (r->selfCompact)
+    {
+        // Consecutive objects, except that a pinned one stays (see PlanSelfCompact).
+        while (x != o)
+        {
+            cursor += ObjectSize(x);
+            x = FindNextMarked(g_markingBitmap, r, x + ObjectAlignment, limit);
+            if (g_heap->IsPinnedInFullGC(r, x))
+            {
+                cursor = x - ObjHeaderSize;
+            }
+        }
+        return cursor + ObjHeaderSize;
+    }
+    // From the first live object of the block, whose new address the plan recorded, follow
+    // the plan: consecutive objects, except that an object that does not fit in the rest of
+    // its destination region goes to the start of the next compactible region.
     while (x != o)
     {
         cursor += ObjectSize(x);
@@ -4723,6 +5535,11 @@ void Heap::MoveCompactSlice(uint32_t begin, uint32_t end)
         Region* r = &g_regions[i];
         if (!r->compactible)
         {
+            continue;
+        }
+        if (r->selfCompact)
+        {
+            MoveSelfCompact(r);
             continue;
         }
         if (dest == nullptr)
@@ -5069,8 +5886,72 @@ uint32_t Heap::GetMemoryLoad()
 {
     uint32_t load = 0;
     uint64_t available = 0;
-    GCToOSInterface::GetMemoryStatus(0, &load, &available, nullptr);
+    GCToOSInterface::GetMemoryStatus(m_physicalRestricted ? m_physicalMemory : 0, &load, &available, nullptr);
     return load;
+}
+
+// The bytes in use by generation: 2 the regular regions, the large object heap the humongous ones.
+void Heap::HeapSizesByGeneration(uint64_t* sizes)
+{
+    for (int i = 0; i < total_generation_count; i++)
+    {
+        sizes[i] = 0;
+    }
+    for (size_t i = 0; i < g_regionCount; i++)
+    {
+        Region* r = &g_regions[i];
+        RegionKind kind = r->kind;
+        if (kind == RegionKind::HumongousStart)
+        {
+            sizes[loh_generation] += (uint64_t)(r->top - r->start);
+        }
+        else if ((kind != RegionKind::Free) && (kind != RegionKind::HumongousCont))
+        {
+            sizes[max_generation] += (uint64_t)(r->top - r->start);
+        }
+    }
+}
+
+// At the end of a cycle, after its last pause.
+void Heap::RecordGCInfo(bool concurrent)
+{
+    LastGCInfo info = {};
+    info.index = m_cycleIndex;
+    info.generation = max_generation;
+    info.concurrent = concurrent;
+    info.compaction = true;   // the cycles evacuate or compact
+    uint64_t sizes[total_generation_count];
+    HeapSizesByGeneration(sizes);
+    for (int i = 0; i < total_generation_count; i++)
+    {
+        info.genSize[i][0] = m_cycleGenSizeBefore[i];
+        info.genSize[i][1] = sizes[i];
+        info.heapSize += sizes[i];
+    }
+    info.committed = m_committedBytes;
+    info.promoted = m_liveAfterLastGC;
+    info.finalizable = m_finalizeQueue.FinalizableCount();
+    info.memoryLoad = GetMemoryLoad();
+    info.pauseMicros[0] = m_cyclePauseMicros[0];
+    info.pauseMicros[1] = m_cyclePauseMicros[1];
+    // The pause time of the cycle against the time since the end of the previous one.
+    int64_t now = GCToOSInterface::QueryPerformanceCounter();
+    if ((m_lastCycleEndForPauseTicks != 0) && (now > m_lastCycleEndForPauseTicks))
+    {
+        double elapsedMicros = (double)(now - m_lastCycleEndForPauseTicks) * 1000000.0 / (double)m_qpf;
+        info.pausePercentage = min(100.0, (double)(info.pauseMicros[0] + info.pauseMicros[1]) * 100.0 / elapsedMicros);
+    }
+    m_lastCycleEndForPauseTicks = now;
+
+    SpinLockHolder holder(&m_gcInfoLock);
+    if (concurrent)
+    {
+        m_lastBackgroundGC = info;
+    }
+    else
+    {
+        m_lastFullBlockingGC = info;
+    }
 }
 
 void Heap::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* totalAvailableMemoryBytes,
@@ -5081,27 +5962,49 @@ void Heap::GetMemoryInfo(uint64_t* highMemLoadThresholdBytes, uint64_t* totalAva
                          uint32_t* pauseTimePct, bool* isCompaction, bool* isConcurrent,
                          uint64_t* genInfoRaw, uint64_t* pauseInfoRaw, int kind)
 {
-    uint64_t total = GCToOSInterface::GetPhysicalMemoryLimit();
-    *highMemLoadThresholdBytes = total * 90 / 100;
-    *totalAvailableMemoryBytes = total;
-    *lastRecordedMemLoadBytes = total * GetMemoryLoad() / 100;
-    *lastRecordedHeapSizeBytes = GetTotalBytesInUse();
-    *lastRecordedFragmentationBytes = 0;
-    *totalCommittedBytes = m_committedBytes;
-    *promotedBytes = m_liveAfterLastGC;
-    *pinnedObjectCount = 0;
-    *finalizationPendingCount = m_finalizeQueue.FinalizableCount();
-    *index = m_gcCount;
-    *generation = max_generation;
-    *pauseTimePct = 0;
-    *isCompaction = true;
-    *isConcurrent = false;
-    for (int i = 0; i < total_generation_count * 4; i++)
+    LastGCInfo info = {};   // ephemeral: none
     {
-        genInfoRaw[i] = 0;
+        SpinLockHolder holder(&m_gcInfoLock);
+        if (kind == gc_kind_full_blocking)
+        {
+            info = m_lastFullBlockingGC;
+        }
+        else if (kind == gc_kind_background)
+        {
+            info = m_lastBackgroundGC;
+        }
+        else if (kind == gc_kind_any)
+        {
+            info = (m_lastBackgroundGC.index > m_lastFullBlockingGC.index) ? m_lastBackgroundGC : m_lastFullBlockingGC;
+        }
     }
-    pauseInfoRaw[0] = (uint64_t)m_lastGCDuration * 10000;
-    pauseInfoRaw[1] = 0;
+
+    uint64_t physical = m_physicalMemory;
+    *highMemLoadThresholdBytes = physical * 90 / 100;
+    *totalAvailableMemoryBytes = (m_hardLimit != 0) ? m_hardLimit : physical;
+    *lastRecordedMemLoadBytes = physical * info.memoryLoad / 100;
+    *lastRecordedHeapSizeBytes = info.heapSize;
+    *lastRecordedFragmentationBytes = 0;
+    *totalCommittedBytes = info.committed;
+    *promotedBytes = info.promoted;
+    *pinnedObjectCount = 0;
+    *finalizationPendingCount = info.finalizable;
+    *index = info.index;
+    *generation = info.generation;
+    *pauseTimePct = (uint32_t)(info.pausePercentage * 100);
+    *isCompaction = info.compaction;
+    *isConcurrent = info.concurrent;
+    int n = 0;
+    for (int i = 0; i < total_generation_count; i++)
+    {
+        genInfoRaw[n++] = info.genSize[i][0];   // size before
+        genInfoRaw[n++] = 0;                    // fragmentation before
+        genInfoRaw[n++] = info.genSize[i][1];   // size after
+        genInfoRaw[n++] = 0;                    // fragmentation after
+    }
+    // TimeSpan units (100 ns).
+    pauseInfoRaw[0] = info.pauseMicros[0] * 10;
+    pauseInfoRaw[1] = info.pauseMicros[1] * 10;
 }
 
 void Heap::DiagWalkObject(Object* obj, walk_fn fn, void* context)

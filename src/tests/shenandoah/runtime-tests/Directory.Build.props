@@ -1,0 +1,46 @@
+<!--
+  Replaces the props of the dotnet/runtime test tree (which need the Arcade SDK and the dnceng
+  feeds) when a test project of src/tests is built with a plain .NET SDK by run-runtime-tests.sh,
+  through -p:DirectoryBuildPropsPath. Every output goes under $(ShenTestOut).
+-->
+<Project>
+  <PropertyGroup>
+    <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', '..', '..'))</RepoRoot>
+    <TestSourceDir>$([MSBuild]::NormalizeDirectory('$(RepoRoot)', 'src', 'tests'))</TestSourceDir>
+    <TestLibraryProjectPath>$(TestSourceDir)Common/CoreCLRTestLibrary/CoreCLRTestLibrary.csproj</TestLibraryProjectPath>
+    <ShenTestRelativeDir>$([MSBuild]::MakeRelative('$(TestSourceDir)', '$(MSBuildProjectDirectory)'))</ShenTestRelativeDir>
+
+    <!-- What the conditions of the test projects and of issues.targets look at. -->
+    <RuntimeFlavor>coreclr</RuntimeFlavor>
+    <TargetArchitecture>x64</TargetArchitecture>
+    <TargetOS>linux</TargetOS>
+    <TargetsWindows>false</TargetsWindows>
+    <TargetsOSX>false</TargetsOSX>
+    <TargetsAppleMobile>false</TargetsAppleMobile>
+    <RunningOnUnix>true</RunningOnUnix>
+    <NetCoreAppToolCurrent>net10.0</NetCoreAppToolCurrent>
+    <XUnitVersion>2.9.3</XUnitVersion>
+
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>preview</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <NoWarn>$(NoWarn);CS0168;CS0169;CS0219;CS0414;CS0618;CS0649;CS1717;CS8981;SYSLIB0050;SYSLIB0051;NU1603;NU1701</NoWarn>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <RunAnalyzers>false</RunAnalyzers>
+    <UseAppHost>false</UseAppHost>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <DebugType>portable</DebugType>
+    <Optimize Condition="'$(Optimize)' == ''">true</Optimize>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <BaseIntermediateOutputPath>$(ShenTestOut)/obj/$(ShenTestRelativeDir)/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <OutputPath>$(ShenTestOut)/bin/$(ShenTestRelativeDir)/$(MSBuildProjectName)/</OutputPath>
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)../NuGet.config</RestoreConfigFile>
+  </PropertyGroup>
+</Project>

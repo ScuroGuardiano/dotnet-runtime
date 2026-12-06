@@ -67,6 +67,7 @@ needs no barriers. Knobs (hexadecimal, like every GC setting):
 | `DOTNET_GCShenConcThreads=N` | GC threads in the concurrent phases (default: a quarter of the pause threads, at least 1) |
 | `DOTNET_GCShenPacing=0` | concurrent mode: no allocation pacing. By default a thread that takes a new allocation chunk while a cycle runs waits (at most 10 ms each time) when the heap allocated since the cycle started is ahead of the cycle's expected progress, so the free regions last until the cycle ends instead of the threads stalling until it does |
 | `DOTNET_GCShenFullSliceRegions=N` | full GC: plan and move the objects in slices of contiguous regions, one per pause thread, each with at least N regions (4 MB) of live objects (default 8; `0`: a slice per pause thread whatever the live size, for the tests) |
+| `DOTNET_GCShenUncommitDelayMs=N` | return the free regions to the OS N ms after they were freed (default 5000; `0`: at the end of the cycle that freed them; `-1`: never). `GC.Collect` with `GCCollectionMode.Aggressive` or low memory returns all of them at the end of its cycle |
 | `DOTNET_JitLoadRefBarrierFastPath=0` | JIT (linux-x64): call the load reference barrier helper for every reference load instead of testing the GC state inline first |
 | `DOTNET_GCShenVerify=2` | also report stack roots still pointing into the collection set at final update refs (legal in fully interruptible code, informational) |
 
@@ -98,3 +99,29 @@ tree, `Dictionary<TKey, TValue>`) outside of GC cycles: `dotnet ReadBench.dll [s
 [nodes = 4096]`, in ns per operation. Compare the fork in the default (concurrent) mode with
 `DOTNET_GCShenConcurrent=0`, where the GC needs no barriers and the JIT emits none, and with
 `DOTNET_JitLoadRefBarrierFastPath=0`. It exits with 100 when every check passed.
+
+## Tests of the dotnet/runtime test tree (`runtime-tests`)
+
+The test tree (`src/tests`) is built by the Arcade SDK from the dnceng feeds. `runtime-tests`
+builds its projects with a plain .NET 10 SDK and nuget.org only instead: the test projects are
+evaluated as they are (`CLRTest*` properties, `issues.targets`, the conditions for linux-x64
+CoreCLR), with `Directory.Build.props`/`.targets` of `runtime-tests` in place of the tree's ones
+(xunit from nuget.org, `CoreCLRTestLibrary` referenced by every test, a reflection runner for the
+`[Fact]` methods of tests without a `Main`). Merged test runners are not built: their tests run one
+by one, each in its own process.
+
+```bash
+cd src/tests/shenandoah/runtime-tests
+# describe and build every project under src/tests/GC (into /tmp/rt), and the exclusions of issues.targets
+./run-runtime-tests.sh build /tmp/rt GC
+# run the priority 0 tests on the fork overlay with Shenandoah, 2 at a time
+JOBS=2 ./run-runtime-tests.sh run /tmp/rt /tmp/overlay shen DOTNET_GCName=libclrgcshen.so
+```
+
+`run` writes `<out>/results/<name>.txt` (`<test> PASS|FAIL|TIMEOUT|SKIP <exit code> <seconds>
+[reason]`) and the output of each test to `<out>/logs/<name>/`. Settings: `PRIORITY=1` (also the
+priority 1 tests, among them the GCSimulator configurations), `LONG=1` (the long-running GC tests),
+`FILTER=<regex>` (test paths), `TIMEOUT=<seconds>` (default 600), `JOBS=<n>`. More than 2 jobs can
+run out of memory on a small machine (the GC tests size their heaps from the physical memory).
+`SKIP=<regex>` at `build` leaves projects out (default `/GC/Stress/`, the reliability framework
+driven by its own configuration).

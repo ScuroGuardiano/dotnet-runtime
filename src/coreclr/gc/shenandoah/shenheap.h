@@ -113,8 +113,13 @@ struct Region
     bool       needsUpdate;      // the references of [start, updateWatermark) still have to
                                  // be updated
     bool       bitmapsDirty;     // free region whose bitmaps may still have marks
+    int64_t    freedTicks;       // free region: when it was freed (QueryPerformanceCounter)
     bool       compactible;      // full GC: the live objects slide (Regular, not pinned)
     uint8_t*   compactTop;       // full GC: the top of the region after the compaction
+    bool       selfCompact;      // full GC: compactible with pinned objects: the objects slide
+                                 // within the region, around the pinned ones
+    uint32_t   pinBegin;         // full GC: its pinned objects, m_pinnedObjects[pinBegin, pinEnd)
+    uint32_t   pinEnd;
 
     // Starts (offsets from start) of the allocation chunks handed out since tams (or
     // earlier), in increasing order. Objects in a chunk are contiguous from its start. Used to

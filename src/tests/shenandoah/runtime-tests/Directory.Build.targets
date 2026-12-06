@@ -1,0 +1,48 @@
+<!-- See Directory.Build.props. -->
+<Project>
+  <PropertyGroup Condition="'$(CLRTestKind)' == 'BuildOnly' or '$(CLRTestKind)' == 'SharedLibrary' or '$(MSBuildProjectName)' == 'CoreCLRTestLibrary'">
+    <OutputType>Library</OutputType>
+  </PropertyGroup>
+  <!-- In the test tree the merged runner references the test library and xunit. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'CoreCLRTestLibrary'">
+    <ProjectReference Include="$(TestLibraryProjectPath)" Condition="'@(ProjectReference->AnyHaveMetadataValue('Filename', 'CoreCLRTestLibrary'))' != 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Remove="xunit" />
+    <PackageReference Include="xunit.extensibility.core" Version="$(XUnitVersion)" />
+    <PackageReference Include="xunit.assert" Version="$(XUnitVersion)" />
+  </ItemGroup>
+  <!-- [Fact] tests without a Main of their own: add one (the test tree generates it). -->
+  <Target Name="ShenAddFactRunner" BeforeTargets="CoreCompile" Condition="'$(OutputType)' == 'Exe'">
+    <ItemGroup>
+      <_ShenSource Include="@(Compile)">
+        <HasMain>$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('%(FullPath)')), '\bstatic\b[^;{}=]*\bMain\s*\('))</HasMain>
+      </_ShenSource>
+      <_ShenMain Include="@(_ShenSource)" Condition="'%(HasMain)' == 'True'" />
+      <Compile Include="$(MSBuildThisFileDirectory)FactRunner.cs" Condition="'@(_ShenMain)' == ''" />
+    </ItemGroup>
+  </Target>
+
+  <!-- One line per property, for run-runtime-tests.sh. -->
+  <Target Name="ShenDescribe">
+    <ItemGroup>
+      <_ShenLine Include="project=$(MSBuildProjectFullPath)" />
+      <_ShenLine Include="target=$(TargetPath)" />
+      <_ShenLine Include="outputtype=$(OutputType)" />
+      <_ShenLine Include="kind=$(CLRTestKind)" />
+      <_ShenLine Include="priority=$(CLRTestPriority)" />
+      <_ShenLine Include="args=$(CLRTestExecutionArguments)" />
+      <_ShenLine Include="unsupported=$(CLRTestTargetUnsupported)" />
+      <_ShenLine Include="disabled=$(DisableProjectBuild)" />
+      <_ShenLine Include="projecttorun=$(CLRTestProjectToRun)" />
+      <_ShenLine Include="longrunning=$(IsLongRunningGCTest)" />
+      <_ShenLine Include="gcsimulator=$(IsGCSimulatorTest)" />
+      <_ShenLine Include="gcstressincompatible=$(GCStressIncompatible)" />
+      <_ShenLine Include="compile=%(Compile.FullPath)" Condition="'@(Compile)' != ''" />
+      <_ShenLine Include="heapverifyincompatible=$(HeapVerifyIncompatible)" />
+      <_ShenLine Include="env=%(CLRTestEnvironmentVariable.Identity)=%(CLRTestEnvironmentVariable.Value)" Condition="'@(CLRTestEnvironmentVariable)' != ''" />
+      <_ShenLine Include="bash=$([System.Text.RegularExpressions.Regex]::Replace('$(CLRTestBashPreCommands)', '[\r\n]+', '&#10;bash='))" Condition="'$(CLRTestBashPreCommands)' != ''" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(ShenDescribeFile)" Lines="@(_ShenLine)" Overwrite="true" />
+  </Target>
+</Project>
