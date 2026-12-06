@@ -5706,6 +5706,9 @@ void CodeGen::genDefinePendingCallLabel(GenTreeCall* call)
     // - CFG may introduce a call to the validator first
     // - Generic virtual methods may compute the target dynamically through a separate helper call
     // - memset/memcpy helper calls emitted for GT_STORE_BLK
+    // - load reference barriers of the references loaded for the call (e.g. the arguments that
+    //   the CallTarget stub of the portable tailcalls loads from the argument buffer: the
+    //   dispatcher recognizes the return address of the target call only)
     if (call->IsHelperCall())
     {
         switch (compiler->eeGetHelperNum(call->gtCallMethHnd))
@@ -5714,6 +5717,7 @@ void CodeGen::genDefinePendingCallLabel(GenTreeCall* call)
             case CORINFO_HELP_VIRTUAL_FUNC_PTR:
             case CORINFO_HELP_MEMSET:
             case CORINFO_HELP_MEMCPY:
+            case CORINFO_HELP_LOAD_REF_BARRIER:
                 return;
             default:
                 break;
