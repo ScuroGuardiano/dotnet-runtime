@@ -193,6 +193,7 @@ struct Agnostic_CORINFO_EE_INFO
     DWORD osType;
     DWORDLONG gcLoadBarrierState;
     DWORD gcLoadBarrierStateMask;
+    DWORDLONG gcLoadBarrierStateIndirection;
 };
 
 struct Agnostic_CORINFO_ASYNC_INFO

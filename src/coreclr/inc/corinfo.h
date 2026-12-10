@@ -1708,6 +1708,11 @@ struct CORINFO_EE_INFO
     // the call then. Null when the JIT must always call the helper.
     const volatile uint32_t* gcLoadBarrierState;
     uint32_t    gcLoadBarrierStateMask;
+    // Or, when gcLoadBarrierState is null (ahead-of-time code): the address of a cell that
+    // holds the address of the GC state word once the code runs (READYTORUN_HELPER_
+    // IndirectGCLoadBarrierState). The JIT loads it into a scratch register
+    // (REG_LOAD_REF_BARRIER_STATE), which the barrier call then kills. Null when unused.
+    const volatile uint32_t* const* gcLoadBarrierStateIndirection;
 };
 
 enum CorInfoContinuationFlags

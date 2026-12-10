@@ -4351,10 +4351,12 @@ void CodeGen::genCodeForCpObj(GenTreeBlk* cpObjNode)
         srcAddrType      = srcAddr->TypeGet();
 
         // With load reference barriers every struct load from memory that may be the
-        // GC heap was replaced by a load from a local temp (fgInsertLoadReferenceBarriers),
-        // so CORINFO_HELP_ASSIGN_BYREF never copies a reference that needs the barrier.
+        // GC heap was replaced by a copy to a local temp (fgInsertLoadReferenceBarriers),
+        // which applies the barrier to each reference of the temp afterwards. That copy
+        // goes to the stack, with plain moves; any other copy has a local source, so
+        // CORINFO_HELP_ASSIGN_BYREF never copies a reference that needs the barrier.
         // Its stub has no barrier: fail the compilation rather than copy stale references.
-        noway_assert(!compiler->compUseLoadRefBarriers() || srcAddr->OperIs(GT_LCL_ADDR));
+        noway_assert(!compiler->compUseLoadRefBarriers() || dstOnStack || srcAddr->OperIs(GT_LCL_ADDR));
 
 #ifdef DEBUG
         GenTree* actualSrcAddr    = srcAddr->gtSkipReloadOrCopy();
@@ -6378,8 +6380,20 @@ void CodeGen::genCall(GenTreeCall* call)
 //     call  CORINFO_HELP_LOAD_REF_BARRIER
 //   DONE:
 //
-// Every register but RAX may be live here, so when the state word is not within reach of
-// a 32-bit displacement the helper is called unconditionally (it checks the state itself).
+// Ahead-of-time code reaches the state word through an import cell that holds its address
+// (gcLoadBarrierStateIndirection, see Compiler::compLoadRefBarrierUsesStateCell), loaded into
+// REG_LOAD_REF_BARRIER_STATE, which the call kills in that mode; the call itself goes through
+// the cell of the helper:
+//
+//     mov   r11, qword ptr [rip+gcLoadBarrierStateIndirection]
+//     test  byte ptr [r11], gcLoadBarrierStateMask
+//     je    DONE
+//     call  qword ptr [rip+CORINFO_HELP_LOAD_REF_BARRIER]
+//   DONE:
+//
+// Every register but RAX (and R11 in the second form) may be live here, so when the state
+// word is not within reach of a 32-bit displacement, or the call target needs R11, the helper
+// is called unconditionally (it checks the state itself).
 //
 // Arguments:
 //    call - the call node
@@ -6395,16 +6409,27 @@ BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
         return nullptr;
     }
 
-    const CORINFO_EE_INFO* const eeInfo = compiler->eeGetEEInfo();
-    if ((eeInfo->gcLoadBarrierState == nullptr) || (eeInfo->gcLoadBarrierStateMask == 0))
+    const CORINFO_EE_INFO* const eeInfo   = compiler->eeGetEEInfo();
+    bool const                   viaCell  = compiler->compLoadRefBarrierUsesStateCell();
+    if (!viaCell && ((eeInfo->gcLoadBarrierState == nullptr) || (eeInfo->gcLoadBarrierStateMask == 0)))
     {
         return nullptr;
     }
 
-    // Only a direct call.
-    if ((call->gtControlExpr != nullptr) || call->IsFastTailCall() || (getCallIndirectionCellReg(call) != REG_NA))
+    // Only a direct call, or, with the state cell, an indirect one through a memory operand
+    // that does not use the scratch register (the cell of the helper in ahead-of-time code).
+    if (call->IsFastTailCall() || (getCallIndirectionCellReg(call) != REG_NA))
     {
         return nullptr;
+    }
+
+    GenTree* const target = call->gtControlExpr;
+    if (target != nullptr)
+    {
+        if (!viaCell || !target->isContained() || ((target->gtGetContainedRegMask() & RBM_LOAD_REF_BARRIER_STATE) != 0))
+        {
+            return nullptr;
+        }
     }
 
     // The only argument in the register of the result.
@@ -6414,15 +6439,35 @@ BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
                  (abiInfo.Segment(0).GetRegister() == REG_LOAD_REF_BARRIER_OBJ) &&
                  (REG_LOAD_REF_BARRIER_OBJ == REG_INTRET));
 
-    size_t const state = (size_t)eeInfo->gcLoadBarrierState;
-    if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(state))
-    {
-        return nullptr;
-    }
-
     uint32_t const mask     = eeInfo->gcLoadBarrierStateMask;
     emitAttr const testSize = (mask <= 0xFF) ? EA_1BYTE : EA_4BYTE;
-    GetEmitter()->emitIns_I_AI(INS_test, EA_SET_FLG(testSize, EA_DSP_RELOC_FLG), (int)mask, (ssize_t)state);
+
+    if (viaCell)
+    {
+        // The call kills the register (compHelperCallKillSet), so it holds nothing live here
+        // but, possibly, the target of the call, checked above.
+        static_assert(REG_LOAD_REF_BARRIER_STATE != REG_LOAD_REF_BARRIER_OBJ, "The register holds the reference");
+        assert((compiler->compHelperCallKillSet(CORINFO_HELP_LOAD_REF_BARRIER) & RBM_LOAD_REF_BARRIER_STATE) != 0);
+
+        size_t const cell = (size_t)eeInfo->gcLoadBarrierStateIndirection;
+        if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(cell))
+        {
+            return nullptr;
+        }
+
+        GetEmitter()->emitIns_R_AI(INS_mov, EA_PTR_DSP_RELOC, REG_LOAD_REF_BARRIER_STATE, (ssize_t)cell);
+        GetEmitter()->emitIns_I_AR(INS_test, testSize, (int)mask, REG_LOAD_REF_BARRIER_STATE, 0);
+    }
+    else
+    {
+        size_t const state = (size_t)eeInfo->gcLoadBarrierState;
+        if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(state))
+        {
+            return nullptr;
+        }
+
+        GetEmitter()->emitIns_I_AI(INS_test, EA_SET_FLG(testSize, EA_DSP_RELOC_FLG), (int)mask, (ssize_t)state);
+    }
 
     BasicBlock* const done = genCreateTempLabel();
     inst_JMP(EJ_je, done);

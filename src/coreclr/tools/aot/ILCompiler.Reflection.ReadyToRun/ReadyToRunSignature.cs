@@ -1605,6 +1605,10 @@ namespace ILCompiler.Reflection.ReadyToRun
                     builder.Append("INDIRECT_TRAP_THREADS");
                     break;
 
+                case ReadyToRunHelper.IndirectGCLoadBarrierState:
+                    builder.Append("INDIRECT_GC_LOAD_BARRIER_STATE");
+                    break;
+
                 //
                 // Delay load helpers
                 //

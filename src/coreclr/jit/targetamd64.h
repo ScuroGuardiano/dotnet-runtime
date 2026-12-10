@@ -546,6 +546,11 @@
   #define REG_LOAD_REF_BARRIER_OBJ     REG_RAX
   #define RBM_LOAD_REF_BARRIER_TRASH   ((RBM_CALLEE_TRASH & ~RBM_INT_CALLEE_TRASH_INIT) | RBM_RAX)
   #define RBM_LOAD_REF_BARRIER_GCTRASH ((RBM_INT_CALLEE_TRASH & ~RBM_INT_CALLEE_TRASH_INIT) | RBM_RAX)
+  // The register that the inline check of the barrier loads the address of the GC state word
+  // into in ahead-of-time code (see Compiler::compLoadRefBarrierUsesStateCell); the barrier
+  // call kills it then. Neither an argument nor a return register of any convention.
+  #define REG_LOAD_REF_BARRIER_STATE   REG_R11
+  #define RBM_LOAD_REF_BARRIER_STATE   RBM_R11
 
   #define RBM_VALIDATE_INDIRECT_CALL_TRASH (RBM_INT_CALLEE_TRASH & ~(RBM_R10 | RBM_RCX))
   #define RBM_VALIDATE_INDIRECT_CALL_TRASH_ALL (RBM_INT_CALLEE_TRASH_ALL & ~(RBM_R10 | RBM_RCX))

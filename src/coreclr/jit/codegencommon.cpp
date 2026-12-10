@@ -756,7 +756,8 @@ regMaskTP Compiler::compHelperCallKillSet(CorInfoHelpFunc helper)
 
 #if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
         case CORINFO_HELP_LOAD_REF_BARRIER:
-            return RBM_LOAD_REF_BARRIER_TRASH;
+            return compLoadRefBarrierUsesStateCell() ? (RBM_LOAD_REF_BARRIER_TRASH | RBM_LOAD_REF_BARRIER_STATE)
+                                                     : RBM_LOAD_REF_BARRIER_TRASH;
 #endif
 
         default:

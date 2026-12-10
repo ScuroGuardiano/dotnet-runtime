@@ -10707,6 +10707,13 @@ public:
         return opts.jitFlags->IsSet(JitFlags::JIT_FLAG_GC_LOAD_BARRIERS);
     }
 
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    // True if the inline check of CORINFO_HELP_LOAD_REF_BARRIER reaches the GC state word
+    // through CORINFO_EE_INFO::gcLoadBarrierStateIndirection (ahead-of-time code), with its
+    // address in REG_LOAD_REF_BARRIER_STATE, which every barrier call then kills.
+    bool compLoadRefBarrierUsesStateCell();
+#endif
+
     //------------------------------------------------------------------------
     // compMethodReturnsMultiRegRetType: Does this method return a multi-reg value?
     //

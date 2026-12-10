@@ -207,6 +207,9 @@ namespace Internal.ReadyToRunConstants
         Module                      = 0x01,
         GSCookie                    = 0x02,
         IndirectTrapThreads         = 0x03,
+        // Not a real helper - the cell holds the address of the GC state word that the
+        // load reference barrier fast path tests (see READYTORUN_FLAG_LoadReferenceBarriers).
+        IndirectGCLoadBarrierState  = 0x04,
 
         //
         // Delay load helpers
@@ -405,5 +408,8 @@ namespace Internal.ReadyToRunConstants
         public const int READYTORUN_PInvokeTransitionFrameSizeInPointerUnits = 11;
         public const int READYTORUN_ReversePInvokeTransitionFrameSizeInPointerUnits_X86 = 5;
         public const int READYTORUN_ReversePInvokeTransitionFrameSizeInPointerUnits_Universal = 2;
+        // The bit of the word ReadyToRunHelper.IndirectGCLoadBarrierState points at that the
+        // load reference barrier fast path tests (GC_STATE_HAS_FORWARDED in gcinterface.h).
+        public const uint READYTORUN_GCLoadBarrierStateMask = 0x2;
     }
 }

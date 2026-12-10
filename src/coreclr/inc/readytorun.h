@@ -309,6 +309,9 @@ enum ReadyToRunHelper
     READYTORUN_HELPER_Module                    = 0x01,
     READYTORUN_HELPER_GSCookie                  = 0x02,
     READYTORUN_HELPER_IndirectTrapThreads       = 0x03,
+    // Not a real helper - the cell holds the address of the GC state word that the
+    // load reference barrier fast path tests (see READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS).
+    READYTORUN_HELPER_IndirectGCLoadBarrierState = 0x04,
 
     //
     // Delay load helpers
@@ -496,6 +499,9 @@ struct READYTORUN_EXCEPTION_CLAUSE
 enum ReadyToRunRuntimeConstants : DWORD
 {
     READYTORUN_PInvokeTransitionFrameSizeInPointerUnits = 11,
+    // The bit of the word READYTORUN_HELPER_IndirectGCLoadBarrierState points at that the
+    // load reference barrier fast path tests (GC_STATE_HAS_FORWARDED in gcinterface.h).
+    READYTORUN_GCLoadBarrierStateMask = 0x2,
 #ifdef TARGET_X86
     READYTORUN_ReversePInvokeTransitionFrameSizeInPointerUnits = 5,
 #else

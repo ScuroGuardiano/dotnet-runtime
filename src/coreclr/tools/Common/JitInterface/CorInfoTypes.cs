@@ -875,6 +875,8 @@ namespace Internal.JitInterface
         // are set while the heap may contain references to forwarded objects (see corinfo.h).
         public IntPtr gcLoadBarrierState;
         public uint gcLoadBarrierStateMask;
+        // Or (ahead-of-time code): the address of a cell that holds the address of the GC state word.
+        public IntPtr gcLoadBarrierStateIndirection;
     }
 
     public unsafe struct CORINFO_ASYNC_INFO

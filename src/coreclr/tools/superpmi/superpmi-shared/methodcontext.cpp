@@ -4399,6 +4399,7 @@ void MethodContext::recGetEEInfo(CORINFO_EE_INFO* pEEInfoOut)
     value.osType                                     = (DWORD)pEEInfoOut->osType;
     value.gcLoadBarrierState                         = CastPointer(pEEInfoOut->gcLoadBarrierState);
     value.gcLoadBarrierStateMask                     = (DWORD)pEEInfoOut->gcLoadBarrierStateMask;
+    value.gcLoadBarrierStateIndirection              = CastPointer(pEEInfoOut->gcLoadBarrierStateIndirection);
 
     GetEEInfo->Add(0, value);
     DEBUG_REC(dmpGetEEInfo(0, value));
@@ -4406,7 +4407,8 @@ void MethodContext::recGetEEInfo(CORINFO_EE_INFO* pEEInfoOut)
 void MethodContext::dmpGetEEInfo(DWORD key, const Agnostic_CORINFO_EE_INFO& value)
 {
     printf("GetEEInfo key %u, value icfi{sz-%u sz-witharg-%u ofl-%u ocsp-%u ocsfp-%u oct-%u ora-%u ossa-%u osap-%u} "
-           "otf-%u ogcs-%u odi-%u odft-%u osdic-%u srpf-%u osps-%u muono-%u tabi-%u osType-%u lrbs-%016" PRIX64 " lrbm-%u",
+           "otf-%u ogcs-%u odi-%u odft-%u osdic-%u srpf-%u osps-%u muono-%u tabi-%u osType-%u lrbs-%016" PRIX64 " lrbm-%u"
+           " lrbi-%016" PRIX64,
            key, value.inlinedCallFrameInfo.size, value.inlinedCallFrameInfo.sizeWithSecretStubArg,
            value.inlinedCallFrameInfo.offsetOfFrameLink,
            value.inlinedCallFrameInfo.offsetOfCallSiteSP, value.inlinedCallFrameInfo.offsetOfCalleeSavedFP,
@@ -4415,7 +4417,7 @@ void MethodContext::dmpGetEEInfo(DWORD key, const Agnostic_CORINFO_EE_INFO& valu
            value.offsetOfThreadFrame, value.offsetOfGCState, value.offsetOfDelegateInstance,
            value.offsetOfDelegateFirstTarget, value.offsetOfWrapperDelegateIndirectCell,
            value.sizeOfReversePInvokeFrame, value.osPageSize, value.maxUncheckedOffsetForNullObject, value.targetAbi,
-           value.osType, value.gcLoadBarrierState, value.gcLoadBarrierStateMask);
+           value.osType, value.gcLoadBarrierState, value.gcLoadBarrierStateMask, value.gcLoadBarrierStateIndirection);
 }
 void MethodContext::repGetEEInfo(CORINFO_EE_INFO* pEEInfoOut)
 {
@@ -4446,6 +4448,7 @@ void MethodContext::repGetEEInfo(CORINFO_EE_INFO* pEEInfoOut)
     pEEInfoOut->osType                             = (CORINFO_OS)value.osType;
     pEEInfoOut->gcLoadBarrierState                 = (const volatile uint32_t*)value.gcLoadBarrierState;
     pEEInfoOut->gcLoadBarrierStateMask             = (uint32_t)value.gcLoadBarrierStateMask;
+    pEEInfoOut->gcLoadBarrierStateIndirection      = (const volatile uint32_t* const*)value.gcLoadBarrierStateIndirection;
 }
 
 void MethodContext::recGetAsyncInfo(const CORINFO_ASYNC_INFO* pAsyncInfo)

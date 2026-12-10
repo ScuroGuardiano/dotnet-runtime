@@ -309,3 +309,30 @@ PhaseStatus Compiler::fgInsertLoadReferenceBarriers()
 
     return modified ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
 }
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+//------------------------------------------------------------------------
+// compLoadRefBarrierUsesStateCell: Does the inline check of the load reference barrier
+// reach the GC state word through an indirection cell?
+//
+// Ahead-of-time code does not know the address of the state word: the runtime stores it in
+// an import cell (READYTORUN_HELPER_IndirectGCLoadBarrierState), CORINFO_EE_INFO::
+// gcLoadBarrierStateIndirection. The check then loads the address into
+// REG_LOAD_REF_BARRIER_STATE, so every barrier call of the method kills that register too
+// (see compHelperCallKillSet, emitGetGCRegsKilledByNoGCCall and genLoadRefBarrierFastPath).
+//
+// Return Value:
+//    True if so; the answer is the same for the whole method.
+//
+bool Compiler::compLoadRefBarrierUsesStateCell()
+{
+    if (!compUseLoadRefBarriers() || (JitConfig.JitLoadRefBarrierFastPath() == 0))
+    {
+        return false;
+    }
+
+    const CORINFO_EE_INFO* const eeInfo = eeGetEEInfo();
+    return (eeInfo->gcLoadBarrierState == nullptr) && (eeInfo->gcLoadBarrierStateIndirection != nullptr) &&
+           (eeInfo->gcLoadBarrierStateMask != 0);
+}
+#endif // TARGET_AMD64 && UNIX_AMD64_ABI

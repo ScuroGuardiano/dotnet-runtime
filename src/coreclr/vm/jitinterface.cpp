@@ -10238,6 +10238,7 @@ void CEEInfo::getEEInfo(CORINFO_EE_INFO *pEEInfoOut)
     // check). Only the linux-x64 helper supports it (vm/amd64/jithelpers_fast.S).
     pEEInfoOut->gcLoadBarrierState = nullptr;
     pEEInfoOut->gcLoadBarrierStateMask = 0;
+    pEEInfoOut->gcLoadBarrierStateIndirection = nullptr;
 #if defined(TARGET_AMD64) && defined(TARGET_UNIX)
     if (GCHeapUtilities::UseLoadReferenceBarrier())
     {
@@ -13907,6 +13908,16 @@ BOOL LoadDynamicInfoEntry(Module *currentModule,
 
                 case READYTORUN_HELPER_IndirectTrapThreads:
                     result = (size_t)&g_TrapReturningThreads;
+                    break;
+
+                case READYTORUN_HELPER_IndirectGCLoadBarrierState:
+                    // Only images compiled with load reference barriers reference this cell,
+                    // and ReadyToRunInfo accepts those only when the GC requires the barrier,
+                    // so g_gc_lrb_state already points at the GC state word, for good.
+                    static_assert(READYTORUN_GCLoadBarrierStateMask == GC_STATE_HAS_FORWARDED,
+                                  "The mask is baked into ReadyToRun code");
+                    _ASSERTE(GCHeapUtilities::UseLoadReferenceBarrier());
+                    result = (size_t)g_gc_lrb_state;
                     break;
 
                 case READYTORUN_HELPER_DelayLoad_MethodCall:

@@ -3354,6 +3354,21 @@ namespace Internal.JitInterface
 
             pEEInfoOut.targetAbi = TargetABI;
             pEEInfoOut.osType = TargetToOs(_compilation.NodeFactory.Target);
+
+            // The GC state word for the load reference barrier fast path: ahead-of-time code
+            // reaches it through an import cell, see READYTORUN_HELPER_IndirectGCLoadBarrierState.
+            pEEInfoOut.gcLoadBarrierState = IntPtr.Zero;
+            pEEInfoOut.gcLoadBarrierStateMask = 0;
+            pEEInfoOut.gcLoadBarrierStateIndirection = IntPtr.Zero;
+#if READYTORUN
+            if (_compilation.NodeFactory.LoadReferenceBarriers)
+            {
+                pEEInfoOut.gcLoadBarrierStateMask =
+                    Internal.ReadyToRunConstants.ReadyToRunRuntimeConstants.READYTORUN_GCLoadBarrierStateMask;
+                pEEInfoOut.gcLoadBarrierStateIndirection = (IntPtr)ObjectToHandle(_compilation.NodeFactory.GetReadyToRunHelperCell(
+                    Internal.ReadyToRunConstants.ReadyToRunHelper.IndirectGCLoadBarrierState));
+            }
+#endif
         }
 
         private void getAsyncInfo(ref CORINFO_ASYNC_INFO pAsyncInfoOut)

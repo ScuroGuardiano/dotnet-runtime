@@ -32,6 +32,7 @@ static class Program
             Run("fields", Fields.Run);
             Run("arrays", Arrays.Run);
             Run("structs", Structs.Run);
+            Run("huge-structs", HugeStructs.Run);
             Run("delegates", Delegates.Run);
             Run("interlocked", Atomics.Run);
             Run("statics", Statics.Run);
@@ -221,6 +222,145 @@ static class Program
             var dict = new Dictionary<string, (string, object)>();
             for (int i = 0; i < 100; i++) dict["k" + i] = ("v" + i, new Node("t", i));
             foreach (KeyValuePair<string, (string, object)> kv in dict) sum += kv.Key.Length + kv.Value.Item1.Length + ((Node)kv.Value.Item2).Value;
+            return sum;
+        }
+    }
+
+    // A struct larger than the largest unroll threshold of a block copy (256 bytes with
+    // AVX-512) with fewer references than the bulk write barrier takes over at (4): a heap ->
+    // stack copy of it is a CpObj, the copy to the temp that the load reference barriers
+    // are then applied to (found in MsQuicConfiguration.CacheKey.Equals(object)).
+    struct Huge
+    {
+        public string S;
+        public Node N;
+        public object O;
+        public long L0;
+        public long L1;
+        public long L2;
+        public long L3;
+        public long L4;
+        public long L5;
+        public long L6;
+        public long L7;
+        public long L8;
+        public long L9;
+        public long L10;
+        public long L11;
+        public long L12;
+        public long L13;
+        public long L14;
+        public long L15;
+        public long L16;
+        public long L17;
+        public long L18;
+        public long L19;
+        public long L20;
+        public long L21;
+        public long L22;
+        public long L23;
+        public long L24;
+        public long L25;
+        public long L26;
+        public long L27;
+        public long L28;
+        public long L29;
+        public long L30;
+        public long L31;
+        public long L32;
+        public long L33;
+        public long L34;
+        public long L35;
+        public long L36;
+
+        public static Huge Create(int seed) => new Huge
+        {
+            S = "huge-" + seed,
+            N = new Node("hn", seed),
+            O = "o" + seed,
+            L0 = seed * 100 + 0,
+            L1 = seed * 100 + 1,
+            L2 = seed * 100 + 2,
+            L3 = seed * 100 + 3,
+            L4 = seed * 100 + 4,
+            L5 = seed * 100 + 5,
+            L6 = seed * 100 + 6,
+            L7 = seed * 100 + 7,
+            L8 = seed * 100 + 8,
+            L9 = seed * 100 + 9,
+            L10 = seed * 100 + 10,
+            L11 = seed * 100 + 11,
+            L12 = seed * 100 + 12,
+            L13 = seed * 100 + 13,
+            L14 = seed * 100 + 14,
+            L15 = seed * 100 + 15,
+            L16 = seed * 100 + 16,
+            L17 = seed * 100 + 17,
+            L18 = seed * 100 + 18,
+            L19 = seed * 100 + 19,
+            L20 = seed * 100 + 20,
+            L21 = seed * 100 + 21,
+            L22 = seed * 100 + 22,
+            L23 = seed * 100 + 23,
+            L24 = seed * 100 + 24,
+            L25 = seed * 100 + 25,
+            L26 = seed * 100 + 26,
+            L27 = seed * 100 + 27,
+            L28 = seed * 100 + 28,
+            L29 = seed * 100 + 29,
+            L30 = seed * 100 + 30,
+            L31 = seed * 100 + 31,
+            L32 = seed * 100 + 32,
+            L33 = seed * 100 + 33,
+            L34 = seed * 100 + 34,
+            L35 = seed * 100 + 35,
+            L36 = seed * 100 + 36,
+        };
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static long Sum(Huge h) => h.S.Length + h.N.Value + ((string)h.O).Length + h.L0 + h.L1 + h.L2 + h.L3 + h.L4 + h.L5 + h.L6 + h.L7 + h.L8 + h.L9 + h.L10 + h.L11 + h.L12 + h.L13 + h.L14 + h.L15 + h.L16 + h.L17 + h.L18 + h.L19 + h.L20 + h.L21 + h.L22 + h.L23 + h.L24 + h.L25 + h.L26 + h.L27 + h.L28 + h.L29 + h.L30 + h.L31 + h.L32 + h.L33 + h.L34 + h.L35 + h.L36;
+    }
+
+    sealed class HugeHolder
+    {
+        public Huge H;
+        public Huge[] Array = new Huge[4];
+    }
+
+    static class HugeStructs
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static long Unbox(object o) => o is Huge h ? Huge.Sum(h) : -1;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Huge FromField(HugeHolder holder) => holder.H;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static long FromArray(HugeHolder holder, int i)
+        {
+            Huge local = holder.Array[i];
+            GC.KeepAlive(holder);
+            return Huge.Sum(local);
+        }
+
+        public static long Run()
+        {
+            var holder = new HugeHolder { H = Huge.Create(1) };
+            for (int i = 0; i < holder.Array.Length; i++) holder.Array[i] = Huge.Create(10 + i);
+            object boxed = Huge.Create(100);
+            GC.Collect();
+
+            long sum = 0;
+            for (int round = 0; round < 64; round++)
+            {
+                sum += Unbox(boxed);
+                Huge copy = FromField(holder);
+                sum += Huge.Sum(copy);
+                sum += FromArray(holder, round & 3);
+                holder.Array[round & 3] = copy;              // stack -> heap
+                holder.H = holder.Array[(round + 1) & 3];    // heap -> heap
+                if ((round & 15) == 0) GC.Collect();
+            }
             return sum;
         }
     }
