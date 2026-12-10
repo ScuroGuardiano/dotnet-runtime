@@ -1106,7 +1106,13 @@ cyklem, 1024 obiekty w cache, ns na element, mediana z 9 przebiegów):
 **Testy:**
 - `run-smoke.sh` z `LRB_FRAMEWORK` i Checked JIT: 66/66 (obrazy przyjęte/odrzucone zgodnie z GC).
 - `r2r/run-r2r-statics.sh`: 4/4.
-- `src/tests/GC` i `src/tests/JIT` na frameworku z fast path: w toku.
+- `src/tests/GC` (priorytet 0+1, bez GCSimulator, 2 testy naraz):
+  - Shenandoah: 175 PASS / 28 SKIP;
+  - verify (`GCShenVerify=1 GCShenContinuous=1`): 174 PASS / 1 FAIL / 28 SKIP. Porażka to
+    `GCHandleCollector/Usage` z przypisu ¹ etapu 8 (zakłada brak innych GC). Uruchomiony
+    osobno pod verify pada 8/8 także z frameworkiem z etapu 11, więc nie jest regresją.
+- `src/tests/JIT` w trybie verify (priorytet 0+1, 4 naraz): 6474 PASS / 6 FAIL / 146 SKIP,
+  dokładnie te same testy co w etapie 11 (porażki jak ze stock GC).
 
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
