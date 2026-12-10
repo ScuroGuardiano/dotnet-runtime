@@ -19,7 +19,7 @@ kontencją z GC.
 | tryb | co sprawdza |
 |---|---|
 | `fork-plain` | fork bez barier zachowuje się jak oryginał |
-| `fork-lrb` | `DOTNET_GCForceLoadBarriers=1`: każdy load przez LRB (weryfikujące MT), R2R wyłączone |
+| `fork-lrb` | `DOTNET_GCForceLoadBarriers=1`: każdy load przez LRB (weryfikujące MT), kod R2R bez barier odrzucany (JIT) |
 | `fork-lrb-gcstress-gen0` | j.w. + bardzo częste GC (poprawność GC info wokół wywołań barier) |
 | `fork-lrb-fullopts` / `minopts` / `osr` | różne poziomy optymalizacji JIT |
 | `fork-lrb-server-gc` | Server GC |
@@ -143,3 +143,30 @@ the runtime under test it makes `CORE_ROOT`, for the tests that start `corerun` 
 run out of memory on a small machine (the GC tests size their heaps from the physical memory).
 `SKIP=<regex>` at `build` leaves projects out (default `/GC/Stress/`, the reliability framework
 driven by its own configuration).
+
+## ReadyToRun z barierami (`crossgen2/`, `r2r/`)
+
+Kod R2R jest używany tylko wtedy, gdy jego bariery pasują do GC: obraz skompilowany
+`crossgen2 --load-reference-barriers` ma flagę `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS` i jest
+przyjmowany tylko przy wymaganym LRB (współbieżny Shenandoah, `GCForceLoadBarriers`), a obraz bez
+niej tylko bez LRB. Odrzucony obraz działa dalej, tylko z JIT. `DOTNET_ReadyToRunLogFile=<plik>`
+zapisuje decyzję dla każdego modułu (`load reference barriers do not match the GC`).
+
+```bash
+# crossgen2 z tego repozytorium, zwykłym SDK i z nuget.org (bez Arcade); potrzebuje
+# libjitinterface_x64.so i libclrjit_unix_x64_x64.so z buildu natywnego (nagłówek skryptu)
+src/tests/shenandoah/crossgen2/build-crossgen2.sh
+# framework 10.0.15 z barierami (~75 s na 4 rdzeniach; wejście może już być R2R)
+src/tests/shenandoah/crossgen2/compile-framework.sh /opt/dotnet/shared/Microsoft.NETCore.App/10.0.15 /tmp/fxlrb
+# smoke także z tym frameworkiem (tryby r2r-*: obrazy przyjęte/odrzucone zgodnie z GC)
+LRB_FRAMEWORK=/tmp/fxlrb src/tests/shenandoah/run-smoke.sh /opt/dotnet artifacts/bin/coreclr/linux.x64.Release /tmp/lrbsmoke/LrbSmoke.dll
+# statyk-struktura spoza version bubble (fixup FieldAddress) pod współbieżnym GC;
+# <overlay> = fork nałożony na 10.0.15 z frameworkiem z /tmp/fxlrb
+src/tests/shenandoah/r2r/run-r2r-statics.sh <overlay>
+```
+
+`r2r/StaticsTest` sprawdza jedyną ścieżkę R2R, w której VM sam czyta referencję z heapu dla
+skompilowanego kodu: helper adresu statyku typu wartościowego spoza version bubble
+(`DynamicHelpers::CreateReturnIndirConst`). Box takiego statyku jest przy wymaganym LRB
+alokowany w POH, inaczej zapisy przez adres kopii from-space giną (bez poprawki: 28% inkrementacji
+utraconych, a `GCShenVerify` zgłasza zapis do from-space).

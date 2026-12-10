@@ -83,6 +83,8 @@ enum ReadyToRunFlag
     READYTORUN_FLAG_COMPONENT                   = 0x00000020,   // This is the header describing a component assembly of composite R2R
     READYTORUN_FLAG_MULTIMODULE_VERSION_BUBBLE  = 0x00000040,   // This R2R module has multiple modules within its version bubble (For versions before version 6.2, all modules are assumed to possibly have this characteristic)
     READYTORUN_FLAG_UNRELATED_R2R_CODE          = 0x00000080,   // This R2R module has code in it that would not be naturally encoded into this module
+    READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS     = 0x00000100,   // Code in this module applies READYTORUN_HELPER_LoadReferenceBarrier to every heap reference load
+                                                                // (concurrently relocating GC); the runtime uses the code only when the GC needs it, and only such code then
 };
 
 enum class ReadyToRunSectionType : uint32_t
@@ -337,6 +339,9 @@ enum ReadyToRunHelper
     READYTORUN_HELPER_CheckedWriteBarrier       = 0x31,
     READYTORUN_HELPER_ByRefWriteBarrier         = 0x32,
     READYTORUN_HELPER_BulkWriteBarrier          = 0x33,
+
+    // Load reference barrier (concurrently relocating GC, see READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS)
+    READYTORUN_HELPER_LoadReferenceBarrier      = 0x34,
 
     // Array helpers
     READYTORUN_HELPER_Stelem_Ref                = 0x38,

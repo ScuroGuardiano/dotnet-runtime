@@ -2876,6 +2876,8 @@ static PCODE getHelperForInitializedStatic(Module * pModule, ReadyToRunFixupKind
 
             // The following code assumes that the statics are pinned that is not the case for collectible types
             _ASSERTE(!pFD->GetEnclosingMethodTable()->Collectible());
+            // ... and that a boxed static does not move while the GC runs concurrently (see
+            // MethodTable::AllocateRegularStaticBox).
 
             // Unbox valuetype fields
             if (pFD->GetFieldType() == ELEMENT_TYPE_VALUETYPE && !pFD->IsRVA())

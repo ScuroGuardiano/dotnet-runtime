@@ -139,6 +139,8 @@ namespace ILCompiler
             new("--make-repro-path") { Description = "Path where to place a repro package" };
         public Option<bool> HotColdSplitting { get; } =
             new("--hot-cold-splitting") { Description = SR.HotColdSplittingOption };
+        public Option<bool> LoadReferenceBarriers { get; } =
+            new("--load-reference-barriers") { Description = SR.LoadReferenceBarriersOption };
         public Option<bool> SynthesizeRandomMibc { get; } =
             new("--synthesize-random-mibc");
 
@@ -215,6 +217,7 @@ namespace ILCompiler
             Options.Add(CallChainProfileFile);
             Options.Add(MakeReproPath);
             Options.Add(HotColdSplitting);
+            Options.Add(LoadReferenceBarriers);
             Options.Add(SynthesizeRandomMibc);
             Options.Add(DeterminismStress);
 

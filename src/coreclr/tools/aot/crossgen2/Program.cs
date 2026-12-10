@@ -92,6 +92,9 @@ namespace ILCompiler
 
             ConfigureImageBase(targetDetails);
 
+            if (Get(_command.LoadReferenceBarriers) && (targetArchitecture != TargetArchitecture.X64 || targetOS != TargetOS.Linux))
+                throw new CommandLineException(SR.LoadReferenceBarriersUnsupportedTarget);
+
             bool versionBubbleIncludesCoreLib = false;
             Dictionary<string, string> inputFilePathsArg = _command.Result.GetValue(_command.InputFilePaths);
             Dictionary<string, string> unrootedInputFilePathsArg = Get(_command.UnrootedInputFilePaths);
@@ -617,6 +620,7 @@ namespace ILCompiler
                         .UseCustomPESectionAlignment(Get(_command.CustomPESectionAlignment))
                         .UseVerifyTypeAndFieldLayout(Get(_command.VerifyTypeAndFieldLayout))
                         .UseHotColdSplitting(Get(_command.HotColdSplitting))
+                        .UseLoadReferenceBarriers(Get(_command.LoadReferenceBarriers))
                         .GenerateOutputFile(outFile)
                         .UseImageBase(_imageBase)
                         .UseILProvider(ilProvider)

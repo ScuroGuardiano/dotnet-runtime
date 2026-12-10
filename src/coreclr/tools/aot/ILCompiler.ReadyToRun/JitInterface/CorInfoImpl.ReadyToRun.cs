@@ -1003,6 +1003,12 @@ namespace Internal.JitInterface
                 case CorInfoHelpFunc.CORINFO_HELP_BULK_WRITEBARRIER:
                     id = ReadyToRunHelper.BulkWriteBarrier;
                     break;
+                case CorInfoHelpFunc.CORINFO_HELP_LOAD_REF_BARRIER:
+                    // Only requested by code compiled with CORJIT_FLAG_GC_LOAD_BARRIERS; the image is
+                    // then marked with READYTORUN_FLAG_LoadReferenceBarriers.
+                    Debug.Assert(_compilation.NodeFactory.LoadReferenceBarriers);
+                    id = ReadyToRunHelper.LoadReferenceBarrier;
+                    break;
 
                 case CorInfoHelpFunc.CORINFO_HELP_ARRADDR_ST:
                     id = ReadyToRunHelper.Stelem_Ref;

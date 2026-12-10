@@ -19,6 +19,7 @@ namespace Internal.ReadyToRunConstants
         READYTORUN_FLAG_Component = 0x00000020,                 // This is the header describing a component assembly of composite R2R
         READYTORUN_FLAG_MultiModuleVersionBubble = 0x00000040,   // This R2R module has multiple modules within its version bubble
         READYTORUN_FLAG_UnrelatedR2RCode = 0x00000080,          // This R2R module has generic code in it that would not be naturally encoded into this module
+        READYTORUN_FLAG_LoadReferenceBarriers = 0x00000100,     // Heap reference loads in this module go through ReadyToRunHelper.LoadReferenceBarrier
     }
 
     public enum ReadyToRunImportSectionType : byte
@@ -234,6 +235,9 @@ namespace Internal.ReadyToRunConstants
         CheckedWriteBarrier         = 0x31,
         ByRefWriteBarrier           = 0x32,
         BulkWriteBarrier            = 0x33,
+
+        // Load reference barrier (concurrently relocating GC)
+        LoadReferenceBarrier        = 0x34,
 
         // Array helpers
         Stelem_Ref                  = 0x38,

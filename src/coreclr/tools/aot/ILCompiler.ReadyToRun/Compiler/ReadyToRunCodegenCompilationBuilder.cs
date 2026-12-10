@@ -40,6 +40,7 @@ namespace ILCompiler
         private int _customPESectionAlignment;
         private bool _verifyTypeAndFieldLayout;
         private bool _hotColdSplitting;
+        private bool _loadReferenceBarriers;
         private CompositeImageSettings _compositeImageSettings;
         private ulong _imageBase;
         private NodeFactoryOptimizationFlags _nodeFactoryOptimizationFlags = new NodeFactoryOptimizationFlags();
@@ -195,6 +196,17 @@ namespace ILCompiler
             return this;
         }
 
+        /// <summary>
+        /// Compile for a garbage collector that relocates objects concurrently: the JIT applies
+        /// CORINFO_HELP_LOAD_REF_BARRIER to every heap reference load and the image is marked with
+        /// READYTORUN_FLAG_LoadReferenceBarriers, so that the runtime uses its code only with such a GC.
+        /// </summary>
+        public ReadyToRunCodegenCompilationBuilder UseLoadReferenceBarriers(bool loadReferenceBarriers)
+        {
+            _loadReferenceBarriers = loadReferenceBarriers;
+            return this;
+        }
+
         public ReadyToRunCodegenCompilationBuilder UseCompositeImageSettings(CompositeImageSettings compositeImageSettings)
         {
             _compositeImageSettings = compositeImageSettings;
@@ -258,6 +270,10 @@ namespace ILCompiler
                 flags |= ReadyToRunFlags.READYTORUN_FLAG_SkipTypeValidation;
             }
             flags |= _compilationGroup.GetReadyToRunFlags();
+            if (_loadReferenceBarriers)
+            {
+                flags |= ReadyToRunFlags.READYTORUN_FLAG_LoadReferenceBarriers;
+            }
 
             NodeFactory factory = new NodeFactory(
                 _context,
@@ -285,6 +301,11 @@ namespace ILCompiler
             if (_hotColdSplitting)
             {
                 corJitFlags.Add(CorJitFlag.CORJIT_FLAG_PROCSPLIT);
+            }
+
+            if (_loadReferenceBarriers)
+            {
+                corJitFlags.Add(CorJitFlag.CORJIT_FLAG_GC_LOAD_BARRIERS);
             }
 
             switch (_optimizationMode)

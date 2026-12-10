@@ -6,6 +6,8 @@
 #
 # Usage: run-smoke.sh <official dotnet root> <fork artifacts bin dir> <test dll> [checked jit dir]
 #   e.g. run-smoke.sh /opt/dotnet artifacts/bin/coreclr/linux.x64.Release out/LrbSmoke.dll
+# With LRB_FRAMEWORK=<dir> (the output of crossgen2/compile-framework.sh: the framework
+# compiled with load reference barriers), also runs modes with that ReadyToRun code.
 set -euo pipefail
 
 official_root=$1
@@ -30,6 +32,10 @@ make_overlay() {
 make_overlay "$work/fork" "$fork_bin"
 if [[ -n "$checked_jit_dir" ]]; then
     make_overlay "$work/fork-checked-jit" "$checked_jit_dir"
+fi
+if [[ -n "${LRB_FRAMEWORK:-}" ]]; then
+    make_overlay "$work/fork-r2r" "$fork_bin"
+    cp "$LRB_FRAMEWORK"/*.dll "$work/fork-r2r/shared/Microsoft.NETCore.App/$runtime_version/"
 fi
 
 baseline_status=0
@@ -138,6 +144,45 @@ if [[ -n "$checked_jit_dir" ]]; then
     run_mode checked-jit-conc-verify     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TieredCompilation=0
     run_mode checked-jit-conc-stress     "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitStress=2 DOTNET_TieredCompilation=0
     run_mode checked-jit-conc-no-fast-path "$work/fork-checked-jit" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_JitLoadRefBarrierFastPath=0 DOTNET_TieredCompilation=0
+fi
+
+# Stage 11. ReadyToRun code is used only when its load reference barriers match the GC
+# (READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS): run_r2r_mode checks the ReadyToRun log of the
+# run, "used" (images accepted, none rejected for the barriers) or "rejected" (none accepted).
+run_r2r_mode() {
+    local name=$1 expect=$2 root=$3; shift 3
+    run_mode "$name" "$root" "$@" DOTNET_ReadyToRunLogFile="$work/$name.r2r"
+    local used rejected
+    used=$(cat "$work/$name.r2r".* 2>/dev/null | grep -c "initialized successfully" || true)
+    rejected=$(cat "$work/$name.r2r".* 2>/dev/null | grep -c "load reference barriers do not match" || true)
+    if { [[ $expect == used ]] && { [[ $used == 0 ]] || [[ $rejected != 0 ]]; }; } ||
+       { [[ $expect == rejected ]] && { [[ $used != 0 ]] || [[ $rejected == 0 ]]; }; }; then
+        echo "FAIL  $name: ReadyToRun images $used used, $rejected rejected (expected: $expect)"
+        failed=1
+    else
+        echo "      ReadyToRun images: $used used, $rejected rejected"
+    fi
+}
+
+# The official framework has no barriers: rejected with Shenandoah.
+run_r2r_mode shen-conc-official-r2r rejected "$work/fork" "${ind[@]}"
+if [[ -n "${LRB_FRAMEWORK:-}" ]]; then
+    # Code with barriers: rejected without them, used with them (with tiered compilation
+    # until the methods are rejitted, without it for good).
+    run_r2r_mode r2r-plain            rejected "$work/fork-r2r"
+    run_r2r_mode r2r-lrb              used "$work/fork-r2r" "${lrb[@]}"
+    run_r2r_mode r2r-lrb-tc-off       used "$work/fork-r2r" "${lrb[@]}" DOTNET_TieredCompilation=0
+    # Shenandoah requires the barriers only when it runs concurrently (GCShenConcurrent=0:
+    # every cycle in one pause, no barriers, the official framework is used).
+    run_r2r_mode r2r-shen-stw         rejected "$work/fork-r2r" "${shen[@]}" DOTNET_GCShenVerify=1 DOTNET_GCShenAggressive=1
+    run_r2r_mode r2r-shen-conc-verify-aggressive used "$work/fork-r2r" "${conc[@]}" DOTNET_TieredCompilation=0
+    run_r2r_mode r2r-shen-conc        used "$work/fork-r2r" "${ind[@]}" DOTNET_GCShenContinuous=1
+    run_r2r_mode r2r-shen-conc-tc-off used "$work/fork-r2r" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_TieredCompilation=0
+    run_r2r_mode r2r-shen-conc-threads used "$work/fork-r2r" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenConcNewObjectsMB=0 DOTNET_GCShenConcThreads=4 DOTNET_GCShenParallelThreads=4 DOTNET_TieredCompilation=0
+    run_r2r_mode r2r-shen-conc-degenerate used "$work/fork-r2r" "${conc[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenPhaseDelayMs=1
+    run_r2r_mode r2r-shen-conc-full   used "$work/fork-r2r" "${ind[@]}" DOTNET_GCShenFull=1 DOTNET_TieredCompilation=0
+    run_r2r_mode r2r-shen-conc-pressure-full used "$work/fork-r2r" "${ind[@]}" DOTNET_GCHeapHardLimit=0x4000000
+    run_r2r_mode r2r-shen-conc-evac-oom used "$work/fork-r2r" "${ind[@]}" DOTNET_GCShenContinuous=1 DOTNET_GCShenEvacOOMStress=0x400 DOTNET_TieredCompilation=0
 fi
 
 exit $failed

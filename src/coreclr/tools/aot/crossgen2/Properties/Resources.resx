@@ -336,6 +336,12 @@
   <data name="HotColdSplittingOption" xml:space="preserve">
     <value>Turn on hot cold splitting optimization.</value>
   </data>
+  <data name="LoadReferenceBarriersOption" xml:space="preserve">
+    <value>Generate code for a garbage collector that relocates objects concurrently: every heap reference load goes through a load reference barrier. The runtime uses such code only with such a garbage collector (linux-x64 only).</value>
+  </data>
+  <data name="LoadReferenceBarriersUnsupportedTarget" xml:space="preserve">
+    <value>Load reference barriers are only supported when targeting linux-x64.</value>
+  </data>
   <data name="MapCsvFileOption" xml:space="preserve">
     <value>Generate a CSV formatted map file</value>
   </data>

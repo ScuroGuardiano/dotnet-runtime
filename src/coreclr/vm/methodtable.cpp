@@ -3497,7 +3497,13 @@ void MethodTable::AllocateRegularStaticBox(FieldDesc* pField, Object** boxedStat
     GCPROTECT_BEGININTERIOR(boxedStaticHandle);
     _ASSERTE(*boxedStaticHandle == nullptr);
     MethodTable* pFieldMT = pField->GetFieldTypeHandleThrowing(CLASS_DEPENDENCIES_LOADED).GetMethodTable();
-    bool hasFixedAddr = HasFixedAddressVTStatics();
+    // A GC that relocates objects concurrently (load reference barriers) must not move the box
+    // either: the ReadyToRun helper for the address of a static field outside the version bubble
+    // reads the box from the static without a barrier (getHelperForInitializedStatic,
+    // DynamicHelpers::CreateReturnIndirConst), so it could return the address of a stale copy
+    // between the evacuation of the box and the update of the static. Collectible types use a
+    // managed helper instead.
+    bool hasFixedAddr = HasFixedAddressVTStatics() || (GCHeapUtilities::UseLoadReferenceBarrier() && !Collectible());
 
     LOG((LF_CLASSLOADER, LL_INFO10000, "\tInstantiating static of type %s\n", pFieldMT->GetDebugClassName()));
     const bool canBeFrozen = !pFieldMT->ContainsGCPointers() && !Collectible();

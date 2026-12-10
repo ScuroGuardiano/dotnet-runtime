@@ -83,6 +83,11 @@ namespace ILCompiler.DependencyAnalysis
 
         public readonly NodeFactoryOptimizationFlags OptimizationFlags;
 
+        /// <summary>
+        /// The code applies load reference barriers (READYTORUN_FLAG_LoadReferenceBarriers).
+        /// </summary>
+        public readonly bool LoadReferenceBarriers;
+
         public ulong ImageBase;
 
         List<ILBodyFixupSignature> _markedILBodyFixupSignatures = new List<ILBodyFixupSignature>();
@@ -204,6 +209,7 @@ namespace ILCompiler.DependencyAnalysis
             int genericCycleBreadthCutoff)
         {
             OptimizationFlags = nodeFactoryOptimizationFlags;
+            LoadReferenceBarriers = (flags & ReadyToRunFlags.READYTORUN_FLAG_LoadReferenceBarriers) != 0;
             TypeSystemContext = context;
             CompilationModuleGroup = compilationModuleGroup;
             ProfileDataManager = profileDataManager;

@@ -460,6 +460,18 @@ static void LogR2r(const char *msg, PEAssembly *pPEAssembly)
 
 #define DoLog(msg) if (s_r2rLogFile != NULL) LogR2r(msg, pFile)
 
+// A GC that relocates objects concurrently requires a load reference barrier on every heap
+// reference load of managed code (GCHeapUtilities::UseLoadReferenceBarrier). Precompiled code
+// has the barriers only when it was compiled for such a GC, which the image records in
+// READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS: code without them would read stale copies of moved
+// objects, and code with them is only slower when no barrier is required. Use the code of an
+// image only when its flag matches the requirement.
+static bool LoadReferenceBarriersMatch(DWORD flags)
+{
+    LIMITED_METHOD_CONTRACT;
+    return ((flags & READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS) != 0) == GCHeapUtilities::UseLoadReferenceBarrier();
+}
+
 // Try to acquire an R2R image for exclusive use by a particular module.
 // Returns true if successful. Returns false if the image is already been used
 // by another module. Each R2R image has a space to store a pointer to the
@@ -635,9 +647,22 @@ PTR_ReadyToRunInfo ReadyToRunInfo::Initialize(Module * pModule, AllocMemTracker 
             DoLog("Ready to Run disabled - composite image not found");
             return NULL;
         }
+
+        // The code is in the composite image: its header has the flags of the code.
+        if (!LoadReferenceBarriersMatch(nativeImage->GetReadyToRunInfo()->GetReadyToRunHeader()->CoreHeader.Flags))
+        {
+            DoLog("Ready to Run disabled - composite image load reference barriers do not match the GC");
+            return NULL;
+        }
     }
     else
     {
+        if (!LoadReferenceBarriersMatch(pHeader->CoreHeader.Flags))
+        {
+            DoLog("Ready to Run disabled - load reference barriers do not match the GC");
+            return NULL;
+        }
+
         if (!AcquireImage(pModule, pLayout, pHeader))
         {
             DoLog("Ready to Run disabled - module already loaded in another assembly load context");

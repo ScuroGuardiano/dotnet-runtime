@@ -97,9 +97,6 @@ public:
 
 #if defined(FEATURE_READYTORUN)
     bool          ReadyToRun(void) const { LIMITED_METHOD_CONTRACT;  return fReadyToRun; }
-    // Precompiled code contains no load reference barriers; it must not be used
-    // with a GC that requires them. Must be called before any assembly is loaded.
-    void          DisableReadyToRun() { LIMITED_METHOD_CONTRACT; fReadyToRun = false; }
 #endif
 
 #if defined(FEATURE_ON_STACK_REPLACEMENT)

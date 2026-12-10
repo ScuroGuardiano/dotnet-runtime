@@ -1,0 +1,39 @@
+<Project>
+  <!--
+    Replaces the repository Directory.Build.props (Arcade) when crossgen2 is built with a plain
+    .NET SDK by build-crossgen2.sh: the properties the crossgen2 projects use, with the values of
+    eng/Versions.props and eng/Version.Details.props.
+  -->
+  <PropertyGroup>
+    <NetCoreAppToolCurrent>net10.0</NetCoreAppToolCurrent>
+    <ShenRepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', '..', '..'))</ShenRepoRoot>
+    <LibrariesProjectRoot>$([MSBuild]::NormalizeDirectory('$(ShenRepoRoot)', 'src', 'libraries'))</LibrariesProjectRoot>
+    <CoreClrProjectRoot>$([MSBuild]::NormalizeDirectory('$(ShenRepoRoot)', 'src', 'coreclr'))</CoreClrProjectRoot>
+    <ToolsProjectRoot>$([MSBuild]::NormalizeDirectory('$(ShenRepoRoot)', 'src', 'tools'))</ToolsProjectRoot>
+    <LangVersion>preview</LangVersion>
+    <Features>strict;nullablePublicOnly</Features>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <TargetOS>linux</TargetOS>
+    <HostOS>linux</HostOS>
+    <TargetArchitecture>x64</TargetArchitecture>
+    <BuildArchitecture>x64</BuildArchitecture>
+    <HostLibPrefix>lib</HostLibPrefix>
+    <HostLibSuffix>.so</HostLibSuffix>
+    <LibPrefix>lib</LibPrefix>
+    <LibSuffix>.so</LibSuffix>
+    <SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
+    <SignAssembly>false</SignAssembly>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+
+    <SystemCommandLineVersion>2.0.13</SystemCommandLineVersion>
+    <StaticCsVersion>0.2.0</StaticCsVersion>
+    <MicrosoftDiaSymReaderVersion>2.0.0</MicrosoftDiaSymReaderVersion>
+
+    <!-- Set by build-crossgen2.sh: the native libraries (libjitinterface, libclrjit_*) and the output. -->
+    <CoreCLRArtifactsPath Condition="'$(CoreCLRArtifactsPath)' != '' and !HasTrailingSlash('$(CoreCLRArtifactsPath)')">$(CoreCLRArtifactsPath)/</CoreCLRArtifactsPath>
+    <RuntimeBinDir>$(ShenCrossgen2Out)</RuntimeBinDir>
+    <BaseIntermediateOutputPath>$(ShenCrossgen2Obj)/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <!-- The libraries are copied next to crossgen2 by the project references. -->
+    <OutputPath>$(ShenCrossgen2Obj)/$(MSBuildProjectName)/bin/</OutputPath>
+  </PropertyGroup>
+</Project>

@@ -506,8 +506,8 @@ HRESULT InitializeLoadReferenceBarrier()
     }
 #endif // FEATURE_INTERPRETER
 
-    // Precompiled code has no load reference barriers.
-    g_pConfig->DisableReadyToRun();
+    // Precompiled code is used only when compiled with load reference barriers
+    // (READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS, see ReadyToRunInfo::Initialize).
 
     g_gc_lrb_state = req.GcState;
     g_gc_lrb_slow = req.LoadReferenceBarrierSlow;
