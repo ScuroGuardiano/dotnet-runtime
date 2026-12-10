@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–10 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–11 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT; kod ReadyToRun z barierami z crossgen2; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -77,7 +77,7 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 | L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | konstrukcyjnie: źródło CpObj to zawsze lokal po fazie LRB (`noway_assert` w codegen) |
 | L6 | kod C++ VM czytający pola obiektów (mirrory `object.h`, statyki, sync blocki, refleksja, …) | centralnie: `OBJECTREF`/`REF<T>` w release na linux-x64 to klasa z LRB (`USE_LRB_OBJECTREFS`, `vars.hpp`); surowe odczyty poprawione ręcznie (etap 4) |
 | L11 | ładunki referencji z heapu, które JIT typuje jako `byref` (element tablicy statyk wątkowych w `fgExpandThreadLocalAccessForCall`) | JIT: przy wymaganym LRB ładunek ma typ `TYP_REF` (etap 4) |
-| L7 | kod prekompilowany (ReadyToRun) | **wyłączony** gdy LRB aktywne |
+| L7 | kod prekompilowany (ReadyToRun) | crossgen2 `--load-reference-barriers` (ta sama faza JIT, helper `READYTORUN_HELPER_LoadReferenceBarrier`), obraz z flagą `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS`; VM używa kodu obrazu tylko, gdy flaga zgadza się z wymaganiem GC (etap 11) |
 | L8 | ręcznie pisane stuby asm czytające referencje | audyt linux-x64: brak (etap 2) |
 | L10 | nietypowane kopie masowe z heapu (`Span<T>.CopyTo`, unbox `Nullable<T>`, `CopyValueClass`, `Array.Copy`, `MemberwiseClone`) do stosu, pamięci natywnej i heapu | VM `InlinedMemmoveGCRefsHelper` → `GcBarrierRequirements::LoadReferenceBarrierBulkCopy` (GC zna układ obiektu źródłowego; cel w heapie: CAS) |
 | L9 | runtime async (`CORJIT_FLAG_ASYNC`, faza po rationalize) | nieobsługiwane — odrzucane |
@@ -127,7 +127,8 @@ loop:
 
 ### 2.4 Bramka bezpieczeństwa
 
-LRB aktywne ⇒ (a) każda metoda JIT-owana z `CORJIT_FLAG_GC_LOAD_BARRIERS`, (b) R2R wyłączone,
+LRB aktywne ⇒ (a) każda metoda JIT-owana z `CORJIT_FLAG_GC_LOAD_BARRIERS`, (b) kod R2R tylko z
+obrazów z flagą `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS` (inne moduły są JIT-owane; etap 11),
 (c) brak interpretera, (d) linux-x64. Złamanie dowolnego warunku = fail-fast przy starcie,
 nigdy cicha korupcja heapu.
 
@@ -222,7 +223,9 @@ Kompletność sprawdzi tryb „poison from-space" w etapie 4.
 - **L8** (stuby asm linux-x64): przejrzane wszystkie `vm/amd64/*.S`. Żaden stub nie przekazuje do
   kodu zarządzanego referencji wczytanej z heapu.
   - Dispatch czyta tylko MethodTable obiektów, a te zawsze są to-space.
-  - `DynamicHelper_ReturnIndirConst` służy wyłącznie R2R, które jest wyłączone.
+  - `DynamicHelper_ReturnIndirConst` służy wyłącznie R2R, które jest wyłączone. (Etap 11: R2R z
+    barierami jest włączone, a ten helper czyta box statyku bez bariery, więc przy wymaganym LRB box
+    trafia do POH.)
   - `Load_*`/`Store_*` należą do interpretera, który jest odrzucany.
   - Statyki zwracają byrefy, z których JIT czyta z LRB.
 - **L10 (nowe): nietypowane kopie masowe heap → stos/pamięć natywna.** Dotyczy
@@ -844,7 +847,8 @@ stosu.
   - Bez R2R `DispatchTailCalls` z CoreLib jest kompilowany w tier0 z OSR. Po przejściu OSR pętla
     dispatchera woła cel z innej głębokości stosu, a test sprawdza właśnie stałość adresu
     argumentu.
-  - Shenandoah zawsze wyłącza kod R2R, bo nie ma w nim LRB (bariera L7, §2).
+  - Shenandoah zawsze wyłącza kod R2R, bo nie ma w nim LRB (bariera L7, §2). Etap 11: z
+    frameworkiem skompilowanym z barierami test przechodzi.
 
 **Testy GC z nowym harnessem** (generator zamiast runnera refleksyjnego, z limitem narzutu GC):
 stock 175, Shenandoah 175, STW 175, verify 174 z 175 (`GCHandleCollector/Usage`, przypis ¹ etapu 8).
@@ -914,7 +918,8 @@ w drzewie `<out>/native` odpowiadającym `src/tests`. Każdy test kopiuje biblio
 | Shenandoah | 6473 | 7 | 146 |
 | verify (`GCShenVerify=1 GCShenContinuous=1`) | 6473 | 7 | 146 |
 
-- Jedyna różnica względem stock to nadal `tailcall_v4/hijacking` (etap 9: R2R wyłączone, OSR).
+- Jedyna różnica względem stock to nadal `tailcall_v4/hijacking` (etap 9: R2R wyłączone, OSR;
+  z frameworkiem z barierami przechodzi, etap 11).
 - 6 porażek wspólnych ze stock GC:
   - `forceinlining/AttributeConflict` i `PositiveCases` sprawdzają decyzje inliningu.
   - `Arrays/misc/arrres_il_r`, `b16102` i `ObjectStackAllocationTests` mają własne asercje.
@@ -922,6 +927,97 @@ w drzewie `<out>/native` odpowiadającym `src/tests`. Każdy test kopiuje biblio
     że wywołujący rozszerzył `int16` ze znakiem, a JIT podaje wartość z `ldind.u2` bez
     rozszerzenia. W `issues.targets` test jest wykluczony tylko dla mono i wasm/Apple.
 - Nie buduje się 7 z 6509 projektów (pakiety spoza nuget.org, tester `debuginfo`).
+
+### Etap 11 — ReadyToRun z barierami (crossgen2, linux-x64)
+
+Do tej pory współbieżny Shenandoah wyłączał R2R (L7), więc cały framework był JIT-owany przy
+starcie. Teraz crossgen2 kompiluje kod z LRB, a VM używa kodu obrazu tylko wtedy, gdy jego bariery
+pasują do GC.
+
+- **Format R2R** (`inc/readytorun.h`, `ReadyToRunConstants.cs`):
+  - helper `READYTORUN_HELPER_LoadReferenceBarrier = 0x34` → `CORINFO_HELP_LOAD_REF_BARRIER`
+    (`readytorunhelpers.h`);
+  - flaga nagłówka `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS = 0x100`.
+  - Wersja formatu się nie zmienia. Runtime bez tej zmiany nie zna helpera 0x34, więc nie
+    rozwiąże fixupów takiego obrazu.
+- **crossgen2 `--load-reference-barriers`** (tylko linux-x64):
+  - ustawia `CORJIT_FLAG_GC_LOAD_BARRIERS`, więc ta sama faza JIT wstawia bariery;
+  - mapuje helper na `ReadyToRunHelper.LoadReferenceBarrier` i oznacza obraz flagą;
+  - w obrazie kompozytowym flaga jest w nagłówku obrazu kompozytowego.
+- **Bez inline fast path w kodzie R2R** (wersja 1). `getEEInfo` w crossgen2 nie podaje adresu
+  stanu GC (`gcLoadBarrierState = null`), więc JIT woła helper przy każdym loadzie, a helper sam
+  sprawdza null i stan.
+  - Komórka helpera jest importem *eager* (`EagerImports`): adres jest rozwiązywany przy ładowaniu
+    obrazu, bez thunka delay-load.
+  - Dlatego wąski kill set helpera (tylko RAX) zostaje poprawny: `call [rip+komórka]` nie zużywa
+    rejestru.
+  - Gorące metody i tak są rekompilowane w tier1 z inline fast path.
+- **VM** (`ReadyToRunInfo::Initialize`): obraz (dla komponentu: jego obraz kompozytowy) jest
+  używany tylko, gdy `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS` == `UseLoadReferenceBarrier()`.
+  - Obraz bez barier pod współbieżnym Shenandoah, albo z barierami bez LRB (stock GC, Shenandoah
+    STW), jest odrzucany. Moduł działa wtedy dalej, JIT-owany.
+  - `DOTNET_ReadyToRunLogFile` zapisuje każdą decyzję.
+  - `EEConfig::DisableReadyToRun` (etap 1) usunięte.
+- **Znaleziony i naprawiony błąd: statyk typu wartościowego spoza version bubble.**
+  - Kod R2R pobiera adres takiego pola z dynamicznego helpera VM (fixup `FieldAddress`,
+    `getHelperForInitializedStatic` → `DynamicHelpers::CreateReturnIndirConst`). Helper czyta box
+    ze slotu statyku *bez bariery* i zwraca `box + 8`.
+  - Między ewakuacją boxa a aktualizacją slotu (update-refs) daje to adres kopii from-space, a
+    zapisy przez niego giną. Przy stockowym GC (kompaktowanie STW) problem nie istnieje.
+  - Box trafia do zwykłej sterty, jeśli struktura ma referencje (bez referencji: FOH). Dotyczy to
+    np. `public static` pól-struktur z innych assembly.
+  - Poprawka: przy wymaganym LRB `MethodTable::AllocateRegularStaticBox` alokuje box w POH, jak
+    dla `[FixedAddressValueType]`. Shenandoah nigdy nie ewakuuje regionów `Pinned`.
+  - Typy kolekcjonowalne i statyki wątkowe idą przez zarządzany helper
+    (`StaticFieldAddressUnbox_Dynamic`), który ma bariery.
+  - Test `src/tests/shenandoah/r2r/StaticsTest`: 20 mln inkrementacji `Statics.S.Count` w kodzie R2R
+    pod ciągłym współbieżnym GC.
+    - Przed poprawką: wynik 14 477 240 (28% zapisów utraconych, box przesunięty 500 razy), a
+      `GCShenVerify` zgłasza „the mutator wrote to a from-space copy".
+    - Po poprawce: wynik dokładny w 4 trybach.
+- Pozostałe ścieżki R2R przejrzane pod kątem odczytów referencji z heapu przez VM. Żadna nie
+  zwraca kodowi R2R referencji wczytanej z heapu bez bariery:
+  - fixupy dają uchwyty, MethodTable, adresy pinowanych magazynów statyków i słowników (loader
+    heap);
+  - helpery R2R to te same implementacje co dla JIT;
+  - stringi to `IND(IND(komórka))` z LRB w kodzie.
+- **Budowanie bez Arcade**:
+  - `src/tests/shenandoah/crossgen2/build-crossgen2.sh` buduje crossgen2 z tego repozytorium
+    zwykłym SDK i z nuget.org. `build.props`/`build.targets` zastępują `Directory.Build.*`
+    repozytorium, a klasę `System.SR` generują z `Resources.resx`.
+  - `compile-framework.sh` kompiluje 172 assembly frameworka 10.0.15 w ~75 s na 4 rdzeniach.
+    Wejście już jest R2R; crossgen2 kompiluje IL ponownie.
+  - CoreLib ma tyle samo metod co bez barier (43 906), a kod jest większy o 12,6%.
+  - Sparse checkout potrzebuje `src/libraries/Common/src` i `src/tools/illink/src/ILLink.Shared`.
+
+**Start aplikacji** (Console + LINQ + `System.Text.Json`, mediana z 30 naprzemiennych uruchomień):
+
+| Konfiguracja | Start |
+|---|---|
+| oficjalny framework, stock GC | 75,6 ms |
+| oficjalny framework, Shenandoah STW (bez LRB, R2R używane) | 76,3 ms |
+| framework z naszego crossgen2 **bez** barier (bez danych PGO/mibc), stock GC | 88,6 ms |
+| **framework z barierami, Shenandoah współbieżny** | **100,5 ms** |
+| oficjalny framework, Shenandoah współbieżny (wszystko JIT, stan sprzed etapu 11) | 284,1 ms |
+| framework z barierami, stock GC (obrazy odrzucone, wszystko JIT) | 263,5 ms |
+
+- Start pod współbieżnym Shenandoah jest 2,8× szybszy.
+- Z pozostałych ~25 ms różnicy ~13 ms to brak danych PGO (oficjalny build kompiluje z `.mibc`).
+  Reszta to wywołania helpera bez fast path i praca współbieżnego GC.
+- Z `TieredCompilation=0` (mediana z 10 uruchomień): ~120 ms zamiast ~530 ms.
+
+**Testy:**
+- `run-smoke.sh` z `LRB_FRAMEWORK`: 66/66.
+  - 13 nowych trybów sprawdza decyzję o obrazach w logu R2R: przyjęte/odrzucone zgodnie z GC,
+    także pod verify+aggressive, z wieloma wątkami, degeneracją, full GC i OOM ewakuacji.
+  - Z `TieredCompilation=0` kod R2R działa do końca programu.
+- `tailcall_v4/hijacking` przechodzi pod Shenandoah i verify.
+- `src/tests/GC` (priorytet 0+1, bez GCSimulator, jak w etapie 8):
+  - Shenandoah: 175 PASS / 28 SKIP;
+  - verify (`GCShenVerify=1 GCShenContinuous=1`): 175 PASS / 28 SKIP.
+- `src/tests/JIT` w trybie verify: 6474 PASS / 6 FAIL / 146 SKIP. Porażki to dokładnie te 6, które
+  występują ze stock GC, więc różnica z etapu 10 (`hijacking`) zniknęła.
+- `r2r/run-r2r-statics.sh`: 4/4.
 
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
@@ -932,5 +1028,7 @@ w drzewie `<out>/native` odpowiadającym `src/tests`. Każdy test kopiuje biblio
    rozsianych po stercie ją fragmentuje (`GCSimulator_270`).
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
-6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`; kod R2R z LRB
-   (crossgen2), żeby Shenandoah nie musiał JIT-ować całego CoreLib.
+6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`.
+7. Inline fast path LRB w kodzie R2R: adres słowa stanu GC przez komórkę importu (jak
+   `IndirectTrapThreads`) i rejestr roboczy w kill secie; kompilacja frameworka z danymi PGO
+   (`.mibc`) jak w oficjalnym buildzie.
