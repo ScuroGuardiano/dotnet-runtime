@@ -55,7 +55,13 @@ internal static class ShenILRunner
             Console.WriteLine(e is TargetInvocationException { InnerException: Exception inner } ? inner.ToString() : e.ToString());
             return 101;
         }
-        Console.WriteLine($"{run} tests run");
+        if (s_found == 0)
+        {
+            // Nothing to run (no public [Fact] or [Theory] method): not a pass.
+            Console.WriteLine("no tests found");
+            return 101;
+        }
+        Console.WriteLine($"{run} tests run, {s_found - run} filtered out");
         return 100;
     }
 
@@ -97,6 +103,9 @@ internal static class ShenILRunner
     }
 
     // Runs the tests of the method: the number run.
+    // The test cases found ([Fact] and [Theory] cases, filtered out or not).
+    private static int s_found;
+
     private static int RunTests(MethodInfo method)
     {
         bool fact = false;
@@ -154,6 +163,7 @@ internal static class ShenILRunner
         {
             cases.AddRange(data.Where(d => d.Length == method.GetParameters().Length));
         }
+        s_found += cases.Count;
         if ((cases.Count == 0) || !ShouldRun(method, filters))
         {
             return 0;

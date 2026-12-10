@@ -95,11 +95,14 @@ build_native() {
 
 # The IL projects none of whose sources has an .entrypoint (their tests are [Fact] methods).
 il_libraries() {
-    local p dir src found
+    local p dir name src found
     { grep "\.ilproj$" "$out/projects.txt" || true; } | while read -r p; do
         dir=$(dirname "$p")
+        name=$(basename "${p%.*}")
         found=0
         while read -r src; do
+            # Most IL projects name their source $(MSBuildProjectName).il.
+            src=${src//\$(MSBuildProjectName)/$name}
             if grep -q "\.entrypoint" "$dir/$src" 2>/dev/null; then found=1; fi
         done < <(grep -o 'Compile Include="[^"]*"' "$p" | cut -d'"' -f2 | tr '\\' '/')
         if [[ $found == 0 ]]; then echo "$p"; fi
