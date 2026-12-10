@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–11 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT; kod ReadyToRun z barierami z crossgen2; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–12 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT, także w kodzie ReadyToRun z barierami z crossgen2; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -74,7 +74,7 @@ Miejsca, w których wartość referencji „wchodzi" do mutatora z heapu:
 | L2 | kopie struktur z GC refami z heapu do lokali/argumentów/returnów (`GT_BLK`) | JIT, ta sama faza: kopia do temp + LRB każdego slotu GC |
 | L3 | `_target` delegata ładowany w `Lowering::LowerDelegateInvoke` | JIT, lowering: wywołanie LRB wstawione przed `PUTARG_*` |
 | L4 | `Interlocked.CompareExchange/Exchange` na `object` | JIT nie intrinsyfikuje (zawsze FCALL), VM: bariera CAS (§2.3) |
-| L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | konstrukcyjnie: źródło CpObj to zawsze lokal po fazie LRB (`noway_assert` w codegen) |
+| L5 | `JIT_ByRefWriteBarrier` (CpObj z nieznanym celem — może trafić na stos) | konstrukcyjnie: po fazie LRB źródło CpObj z celem poza stosem to zawsze lokal (`noway_assert` w codegen; kopia z heapu do tempa fazy idzie na stos zwykłymi `movsq`, etap 12) |
 | L6 | kod C++ VM czytający pola obiektów (mirrory `object.h`, statyki, sync blocki, refleksja, …) | centralnie: `OBJECTREF`/`REF<T>` w release na linux-x64 to klasa z LRB (`USE_LRB_OBJECTREFS`, `vars.hpp`); surowe odczyty poprawione ręcznie (etap 4) |
 | L11 | ładunki referencji z heapu, które JIT typuje jako `byref` (element tablicy statyk wątkowych w `fgExpandThreadLocalAccessForCall`) | JIT: przy wymaganym LRB ładunek ma typ `TYP_REF` (etap 4) |
 | L7 | kod prekompilowany (ReadyToRun) | crossgen2 `--load-reference-barriers` (ta sama faza JIT, helper `READYTORUN_HELPER_LoadReferenceBarrier`), obraz z flagą `READYTORUN_FLAG_LOAD_REFERENCE_BARRIERS`; VM używa kodu obrazu tylko, gdy flaga zgadza się z wymaganiem GC (etap 11) |
@@ -110,6 +110,18 @@ Helper (`JIT_LoadReferenceBarrier`, asm) zachowuje wszystkie rejestry ogólne po
 dla alokatora rejestrów jest wywołaniem `NoGC` z wąskim kill setem (RAX + rejestry wektorowe,
 maskowe i APX). Gdy słowo stanu jest poza zasięgiem 32-bitowego przesunięcia od kodu, JIT woła
 helper bezwarunkowo (helper sprawdza stan sam).
+
+Kod ReadyToRun nie zna adresu słowa stanu: czyta go z komórki importu, którą runtime wypełnia
+przy ładowaniu obrazu (etap 12). Rejestr roboczy R11 jest wtedy w kill secie każdego wywołania
+bariery:
+
+```
+mov  r11, qword ptr [rip+komórka]   ; CORINFO_EE_INFO::gcLoadBarrierStateIndirection
+test byte ptr [r11], 2
+je   DONE
+call qword ptr [rip+komórka helpera]
+DONE:
+```
 
 ### 2.3 Bariera CAS
 
@@ -219,7 +231,8 @@ Kompletność sprawdzi tryb „poison from-space" w etapie 4.
   każdy load struktury spod adresu, który nie jest adresem lokala, na kopię do tempa, więc źródłem
   `CpObj` jest zawsze lokal. Pilnuje tego `noway_assert` w `genCodeForCpObj` (xarch): naruszenie
   oznacza nieudaną kompilację, a nie cichą kopię nieaktualnych referencji. Na linux-x64 stub jest
-  wołany tylko z kodu JIT.
+  wołany tylko z kodu JIT. (Etap 12: sama kopia z heapu do tempa fazy też bywa `CpObj`, z celem na
+  stosie i bez stuba; `noway_assert` dopuszcza ją od tej pory.)
 - **L8** (stuby asm linux-x64): przejrzane wszystkie `vm/amd64/*.S`. Żaden stub nie przekazuje do
   kodu zarządzanego referencji wczytanej z heapu.
   - Dispatch czyta tylko MethodTable obiektów, a te zawsze są to-space.
@@ -944,7 +957,7 @@ pasują do GC.
   - ustawia `CORJIT_FLAG_GC_LOAD_BARRIERS`, więc ta sama faza JIT wstawia bariery;
   - mapuje helper na `ReadyToRunHelper.LoadReferenceBarrier` i oznacza obraz flagą;
   - w obrazie kompozytowym flaga jest w nagłówku obrazu kompozytowego.
-- **Bez inline fast path w kodzie R2R** (wersja 1). `getEEInfo` w crossgen2 nie podaje adresu
+- **Bez inline fast path w kodzie R2R** (wersja 1, fast path dodaje etap 12). `getEEInfo` w crossgen2 nie podaje adresu
   stanu GC (`gcLoadBarrierState = null`), więc JIT woła helper przy każdym loadzie, a helper sam
   sprawdza null i stan.
   - Komórka helpera jest importem *eager* (`EagerImports`): adres jest rozwiązywany przy ładowaniu
@@ -1019,6 +1032,82 @@ pasują do GC.
   występują ze stock GC, więc różnica z etapu 10 (`hijacking`) zniknęła.
 - `r2r/run-r2r-statics.sh`: 4/4.
 
+### Etap 12 — inline fast path LRB w kodzie ReadyToRun (linux-x64)
+
+W etapie 11 kod R2R wołał helper bariery przy każdym loadzie referencji, bo nie znał adresu
+słowa stanu GC. Teraz testuje stan inline, jak kod JIT, a adres słowa czyta z komórki importu:
+
+```
+mov  r11, qword ptr [rip+komórka]   ; READYTORUN_HELPER_IndirectGCLoadBarrierState
+test byte ptr [r11], 2              ; READYTORUN_GCLoadBarrierStateMask = GC_STATE_HAS_FORWARDED
+je   DONE
+call qword ptr [rip+komórka helpera]
+DONE:
+```
+
+- **Format R2R**: `READYTORUN_HELPER_IndirectGCLoadBarrierState = 0x04` (nie helper, tylko
+  komórka, jak `IndirectTrapThreads`) i stała `READYTORUN_GCLoadBarrierStateMask = 0x2`
+  (`static_assert` z `GC_STATE_HAS_FORWARDED` w VM).
+  - Komórka jest importem *eager*: VM wpisuje do niej `g_gc_lrb_state` przy ładowaniu obrazu
+    (`jitinterface.cpp`, ten sam `switch` co `IndirectTrapThreads`).
+  - Obraz z barierami jest przyjmowany tylko przy wymaganym LRB (etap 11), więc `g_gc_lrb_state`
+    wskazuje wtedy już na słowo stanu GC i się nie zmienia.
+  - Obrazy z etapu 11 działają dalej (nie odwołują się do komórki), ale runtime sprzed etapu 12 nie
+    rozwiąże komórki 0x04 w nowych obrazach.
+- **JIT-EE**: `CORINFO_EE_INFO::gcLoadBarrierStateIndirection` (nowy GUID, superpmi,
+  `CorInfoTypes.cs`). crossgen2 podaje komórkę i maskę, gdy kompiluje z barierami. VM podaje
+  `null` (JIT w runtime dalej testuje słowo bezpośrednio, `test byte ptr [rip+state], 2`).
+- **JIT**:
+  - `Compiler::compLoadRefBarrierUsesStateCell()`: komórka zamiast adresu i włączony fast path.
+  - Tylko wtedy R11 (`REG_LOAD_REF_BARRIER_STATE`) dochodzi do kill setu wywołania bariery, i w
+    LSRA (`compHelperCallKillSet`), i w GC info (`emitGetGCRegsKilledByNoGCCall`). Kill set w JIT
+    runtime się nie zmienia. R11 nie jest argumentem ani wynikiem helpera.
+  - `genLoadRefBarrierFastPath` przyjmuje wywołanie przez komórkę helpera (zawarte
+    `IND(adres)`), jeśli cel nie używa R11. Wywołanie bez fast path zostaje, gdy cel potrzebuje
+    R11, przy komórce pośredniej (R2R delay-load) i przy fast tail callu.
+  - `mov r11` jest w każdym miejscu bariery (7 bajtów), także w pętli. Wyniesienie go z pętli
+    wymagałoby węzła IR zamiast sekwencji w codegen.
+- **Znaleziony i naprawiony błąd (z etapu 2): za ostry `noway_assert` w `genCodeForCpObj`.**
+  - Checked JIT podczas kompilacji frameworka: assert w `MsQuicConfiguration+CacheKey:Equals(object)`
+    (unbox struktury 176 B z 3 referencjami).
+  - Faza LRB kopiuje strukturę z heapu do tempa i nakłada barierę na każdy slot. Kopia większa niż
+    próg unrollu (64–256 B, zależnie od ISA) i z mniej niż 4 referencjami (od 4 przejmuje ją
+    `CORINFO_HELP_BULK_WRITEBARRIER`) jest `CpObj` ze źródłem w heapie i celem na stosie.
+  - Taka kopia to zwykłe `movsq`, bez stuba `ASSIGN_BYREF`, więc jest poprawna. Assert wymagał
+    jednak źródła-lokala bez względu na cel.
+  - W Release kompilacja FullOpts takiej metody kończyła się błędem i JIT ponawiał ją w MinOpts
+    (sprawdzone na JIT bez poprawki: crossgen2 tworzy listing FullOpts bez kodu, potem MinOpts).
+    Kod był poprawny, ale nieoptymalizowany: w R2R i w tier1.
+  - Poprawka: assert sprawdza źródło tylko dla celu poza stosem (`dstOnStack`). Test: `LrbSmoke`
+    `huge-structs` (struktura 320 B z 3 referencjami: unbox, pole, element tablicy).
+- **Weryfikacja kodu**:
+  - Disassembly (crossgen2 `--codegenopt JitDisasm`) jak wyżej.
+  - System.Text.Json: 4026 wywołań bariery w 3052 metodach, wszystkie z fast path.
+  - Framework (172 assembly) kompiluje się Checked JIT-em bez assertów (przed poprawką CpObj:
+    171/172).
+  - Framework jest większy o 5,6% niż z etapu 11 (61,5 → 64,9 MB), CoreLib o 4%.
+
+**Wydajność** (mikrobenchmark, kod R2R z `TieredCompilation=0`, współbieżny Shenandoah poza
+cyklem, 1024 obiekty w cache, ns na element, mediana z 9 przebiegów):
+
+| Kod | Lista (`n = n.Next`) | Tablica (`a[i]`, `a[i].Payload is string`) |
+|---|---|---|
+| R2R bez barier, stock GC | 1,59 | 3,73 |
+| **R2R z barierami, fast path (etap 12)** | **1,60** | **4,39** (+18%) |
+| R2R z barierami, zawsze helper (etap 11) | 1,90 (+19%) | 6,40 (+71%) |
+
+- W liście koszt bariery chowa się w zależności load → load; w tablicy są dwie bariery na element.
+- Kod JIT (tier1) robi tablicę w 1,62 ns niezależnie od barier: R2R woła
+  `CORINFO_HELP_READYTORUN_ISINSTANCEOF` dla `is string`, JIT porównuje MethodTable inline.
+- Start aplikacji (hello: Console + LINQ + JSON) się nie zmienia: mediana 91,0 → 91,8 ms
+  (30 naprzemiennych uruchomień), z `TieredCompilation=0` różnica sparowana +1 ms przy rozrzucie
+  ±7 ms. Start to głównie ładowanie typów, fixupy i JIT, a gorący kod i tak trafia do tier1.
+
+**Testy:**
+- `run-smoke.sh` z `LRB_FRAMEWORK` i Checked JIT: 66/66 (obrazy przyjęte/odrzucone zgodnie z GC).
+- `r2r/run-r2r-statics.sh`: 4/4.
+- `src/tests/GC` i `src/tests/JIT` na frameworku z fast path: w toku.
+
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
@@ -1029,6 +1118,5 @@ pasują do GC.
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
 6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`.
-7. Inline fast path LRB w kodzie R2R: adres słowa stanu GC przez komórkę importu (jak
-   `IndirectTrapThreads`) i rejestr roboczy w kill secie; kompilacja frameworka z danymi PGO
-   (`.mibc`) jak w oficjalnym buildzie.
+7. Kompilacja frameworka z danymi PGO (`.mibc`) jak w oficjalnym buildzie; wyniesienie
+   `mov r11, [komórka]` bariery R2R z pętli (węzeł IR zamiast sekwencji w codegen).
