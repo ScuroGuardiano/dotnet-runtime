@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–9 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–10 ukończone** (bariery L1–L6, L8, L10, L11 z inline fast path w JIT; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -835,7 +835,7 @@ stosu.
 | Shenandoah | 6416 | 64 | 146 |
 | verify (`GCShenVerify=1 GCShenContinuous=1`) | 6416 | 64 | 146 |
 
-- 63 porażki są wspólne ze stock GC. Prawie wszystkie to testy z natywnymi bibliotekami, które
+- (Natywne biblioteki: etap 10.) 63 porażki są wspólne ze stock GC. Prawie wszystkie to testy z natywnymi bibliotekami, które
   drzewo testów buduje CMake-iem (`jit64/hfa`, `callconv`, `StructABI`, `SIMD/Vector3Interop`…:
   `DllNotFoundException`). Reszta (np. `forceinlining`, wrażliwe na optymalizacje) pada tak samo
   na stock.
@@ -886,6 +886,43 @@ konfigurację):
 - OpenJDK ma ten sam kompromis: przy stercie zapełnionej żywymi danymi Shenandoah rzuca
   `OutOfMemoryError` po `ShenandoahNoProgressThreshold` full GC bez postępu.
 
+### Etap 10 — natywne komponenty testów i poprawki harnessu (linux-x64)
+
+**Natywne biblioteki testów.** `run-runtime-tests.sh build` buduje projekty CMake z `src/tests`
+tak jak `src/tests/build.sh` (`eng/native/gen-buildsys.sh`, clang): 39 bibliotek w kilka sekund,
+w drzewie `<out>/native` odpowiadającym `src/tests`. Każdy test kopiuje biblioteki swojego
+`CMakeProjectReference`, tak jak `CopyNativeProjectBinaries` w drzewie testów.
+
+**Poprawki harnessu znalezione przy okazji:**
+- `CORE_ROOT`: `JIT/Directed/tls/TestTLSWithLoadedDlls` sam uruchamia `corerun -l <biblioteka>`.
+  `run` składa `CORE_ROOT` z frameworka testowanego runtime'u i `corerun` z buildu (`CORERUN`).
+  Proces potomny dziedziczy ustawienia, więc też działa na Shenandoah.
+- `JIT/Regression/JitBlue/Runtime_101046` ma `.csproj` i `.ilproj` o tej samej nazwie (C# to
+  źródło referencyjne IL). Oba pisały do tych samych katalogów `bin`/`obj`. Wariant IL buduje się
+  teraz do `<nazwa>_il` i w wynikach występuje jako `Runtime_101046_il`.
+- Klasyfikacja testów IL: `il_libraries` nie rozwijał `$(MSBuildProjectName)` w `Compile`, więc
+  768 z 840 projektów IL uznanych za biblioteki miało `.entrypoint`. Szły przez `ShenILRunner`
+  zamiast jako exe. Dwa z nich (`Runtime_106607`, `Runtime_84522`, klasa niepubliczna) przechodziły
+  bez uruchomienia czegokolwiek. Teraz bibliotek IL jest 72. Runner, który nie znajdzie żadnego
+  przypadku testowego, zwraca błąd.
+
+**Wyniki** (pełne przebiegi `src/tests/JIT`, priorytet 0+1, 4 testy naraz):
+
+| Tryb | PASS | FAIL | SKIP |
+|---|---|---|---|
+| stock GC | 6474 | 6 | 146 |
+| Shenandoah | 6473 | 7 | 146 |
+| verify (`GCShenVerify=1 GCShenContinuous=1`) | 6473 | 7 | 146 |
+
+- Jedyna różnica względem stock to nadal `tailcall_v4/hijacking` (etap 9: R2R wyłączone, OSR).
+- 6 porażek wspólnych ze stock GC:
+  - `forceinlining/AttributeConflict` i `PositiveCases` sprawdzają decyzje inliningu.
+  - `Arrays/misc/arrres_il_r`, `b16102` i `ObjectStackAllocationTests` mają własne asercje.
+  - `Runtime_101046_il` pada też na oficjalnym runtime 10.0.15. Natywna funkcja (clang) zakłada,
+    że wywołujący rozszerzył `int16` ze znakiem, a JIT podaje wartość z `ldind.u2` bez
+    rozszerzenia. W `issues.targets` test jest wykluczony tylko dla mono i wasm/Apple.
+- Nie buduje się 7 z 6509 projektów (pakiety spoza nuget.org, tester `debuginfo`).
+
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
@@ -895,7 +932,5 @@ konfigurację):
    rozsianych po stercie ją fragmentuje (`GCSimulator_270`).
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
-6. Natywne biblioteki testów (CMake w `src/tests`) w `runtime-tests`: bez nich ok. 60 testów JIT
-   (`jit64/hfa`, `callconv`, `StructABI`…) pada na `DllNotFoundException`.
-7. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`; kod R2R z LRB
+6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`; kod R2R z LRB
    (crossgen2), żeby Shenandoah nie musiał JIT-ować całego CoreLib.
