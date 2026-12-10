@@ -9,6 +9,10 @@
     <TestSourceDir>$([MSBuild]::NormalizeDirectory('$(RepoRoot)', 'src', 'tests'))</TestSourceDir>
     <TestLibraryProjectPath>$(TestSourceDir)Common/CoreCLRTestLibrary/CoreCLRTestLibrary.csproj</TestLibraryProjectPath>
     <ShenTestRelativeDir>$([MSBuild]::MakeRelative('$(TestSourceDir)', '$(MSBuildProjectDirectory)'))</ShenTestRelativeDir>
+    <!-- The output directory name: an IL project next to a C# one of the same name (its reference
+         source, e.g. JIT/Regression/JitBlue/Runtime_101046) gets its own, as in run-runtime-tests.sh. -->
+    <ShenOutputName>$(MSBuildProjectName)</ShenOutputName>
+    <ShenOutputName Condition="'$(MSBuildProjectExtension)' == '.ilproj' and Exists('$(MSBuildProjectDirectory)/$(MSBuildProjectName).csproj')">$(MSBuildProjectName)_il</ShenOutputName>
 
     <!-- What the conditions of the test projects and of issues.targets look at. -->
     <RuntimeFlavor>coreclr</RuntimeFlavor>
@@ -44,8 +48,8 @@
     <DebugType>portable</DebugType>
     <Optimize Condition="'$(Optimize)' == ''">true</Optimize>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
-    <BaseIntermediateOutputPath>$(ShenTestOut)/obj/$(ShenTestRelativeDir)/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
-    <OutputPath>$(ShenTestOut)/bin/$(ShenTestRelativeDir)/$(MSBuildProjectName)/</OutputPath>
+    <BaseIntermediateOutputPath>$(ShenTestOut)/obj/$(ShenTestRelativeDir)/$(ShenOutputName)/</BaseIntermediateOutputPath>
+    <OutputPath>$(ShenTestOut)/bin/$(ShenTestRelativeDir)/$(ShenOutputName)/</OutputPath>
     <RestoreConfigFile>$(MSBuildThisFileDirectory)../NuGet.config</RestoreConfigFile>
   </PropertyGroup>
 </Project>

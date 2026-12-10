@@ -21,7 +21,8 @@
 #   long-running GC tests are skipped unless $LONG=1; $FILTER and $FILTER_OUT select test paths by
 #   regular expression), and writes <out dir>/results/<run name>.txt:
 #   "<test> PASS|FAIL|TIMEOUT|KILLED|SKIP <exit code> <seconds> [reason]". A test passes with exit
-#   code 100; KILLED: SIGKILL before the timeout (the OOM killer).
+#   code 100; KILLED: SIGKILL before the timeout (the OOM killer). CORE_ROOT is the framework of
+#   <dotnet root> with corerun ($CORERUN, default artifacts/bin/coreclr/linux.x64.Release/corerun).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -214,6 +215,8 @@ run_one() {   # <describe file>: prints the result line
     local project name target projecttorun args priority reason
     project=$(describe_value "$f" project)
     name=$(realpath --relative-to="$tests" "$(dirname "$project")")/$(basename "${project%.*}")
+    # An IL project next to a C# one of the same name (Directory.Build.props: ShenOutputName).
+    if [[ "$project" == *.ilproj && -f "${project%.*}.csproj" ]]; then name+="_il"; fi
     priority=$(describe_value "$f" priority); priority=${priority:-0}
     target=$(describe_value "$f" target)
     projecttorun=$(describe_value "$f" projecttorun)
@@ -277,6 +280,17 @@ cmd_run() {
     out=$(realpath -m "$1"); root=$(realpath -m "$2"); run_name=$3; shift 3
     run_env=("$@")
     mkdir -p "$out/results" "$out/logs/$run_name"
+    # CORE_ROOT, as in the test tree, for the tests that start corerun themselves
+    # (JIT/Directed/tls/TestTLSWithLoadedDlls): the framework of <dotnet root> and corerun
+    # ($CORERUN, default the one of the runtime build), linked into <out dir>/core_root/<run name>.
+    local corerun=${CORERUN:-$repo/artifacts/bin/coreclr/linux.x64.Release/corerun}
+    local fx=("$root"/shared/Microsoft.NETCore.App/*)
+    if [[ -f "$corerun" && ${#fx[@]} -eq 1 && -d "${fx[0]}" ]]; then
+        export CORE_ROOT="$out/core_root/$run_name"
+        rm -rf "$CORE_ROOT"; mkdir -p "$CORE_ROOT"
+        ln -s "$(realpath "${fx[0]}")"/* "$CORE_ROOT/"
+        ln -sf "$(realpath "$corerun")" "$CORE_ROOT/corerun"
+    fi
     export out root run_name tests PRIORITY LONG TIMEOUT FILTER FILTER_OUT
     export -f run_one describe_value excluded
     # bash cannot export arrays: pass the settings through a variable.

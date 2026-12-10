@@ -116,8 +116,13 @@ fetches its sources at the commit `eng/Version.Details.xml` pins (VMR `dotnet/do
 it. An IL test without `.entrypoint` (in the tree, a library called by a merged runner) is built as
 a library and run by `ShenILRunner` (`tools/ILRunner.cs`), which applies the same rules by
 reflection. Merged test runners are not built: their tests run one by one, each in its own process.
-`build` needs nuget.org and github.com, and builds the projects in batches (`BATCH=<n>`, default
-600: one MSBuild run over the ~6500 JIT projects grows past 6 GB).
+The native test components (the CMake projects under `src/tests`, e.g. the P/Invoke targets of
+`JIT/jit64/hfa`, `callconv`, `StructABI`) are built first, as `src/tests/build.sh` does
+(`eng/native/gen-buildsys.sh`, clang), into `<out>/native`; each test copies the libraries of its
+`CMakeProjectReference` from there. An IL project next to a C# project of the same name (its
+reference source) is built into `<name>_il` and reported as `<test>_il`.
+`build` needs nuget.org, github.com, cmake and clang, and builds the projects in batches
+(`BATCH=<n>`, default 600: one MSBuild run over the ~6500 JIT projects grows past 6 GB).
 
 ```bash
 cd src/tests/shenandoah/runtime-tests
@@ -132,7 +137,9 @@ JOBS=2 ./run-runtime-tests.sh run /tmp/rt /tmp/overlay shen DOTNET_GCName=libclr
 `run` writes `<out>/results/<name>.txt` (`<test> PASS|FAIL|TIMEOUT|SKIP <exit code> <seconds>
 [reason]`) and the output of each test to `<out>/logs/<name>/`. Settings: `PRIORITY=1` (also the
 priority 1 tests, among them the GCSimulator configurations), `LONG=1` (the long-running GC tests),
-`FILTER=<regex>` (test paths), `FILTER_OUT=<regex>` (test paths left out), `TIMEOUT=<seconds>` (default 600), `JOBS=<n>`. More than 2 jobs can
+`FILTER=<regex>` (test paths), `FILTER_OUT=<regex>` (test paths left out), `TIMEOUT=<seconds>` (default 600), `JOBS=<n>`,
+`CORERUN=<path>` (default `artifacts/bin/coreclr/linux.x64.Release/corerun`: with the framework of
+the runtime under test it makes `CORE_ROOT`, for the tests that start `corerun` themselves). More than 2 jobs can
 run out of memory on a small machine (the GC tests size their heaps from the physical memory).
 `SKIP=<regex>` at `build` leaves projects out (default `/GC/Stress/`, the reliability framework
 driven by its own configuration).
