@@ -38,6 +38,19 @@
   </ItemGroup>
   <Import Project="$(TestSourceDir)Common/XUnitWrapperGenerator/XUnitWrapperGenerator.props" />
 
+  <!-- As CopyNativeProjectBinaries in the test tree: the libraries of the CMake projects the test
+       references, from the native build of run-runtime-tests.sh ($(ShenTestOut)/native, a tree
+       like src/tests). -->
+  <Target Name="ShenCopyNativeLibraries" AfterTargets="Build" Condition="'@(CMakeProjectReference)' != ''">
+    <ItemGroup>
+      <_ShenCMakeProject Include="@(CMakeProjectReference->'%(FullPath)')" />
+      <_ShenNativeFolder Include="$([System.String]::Copy('%(_ShenCMakeProject.RelativeDir)').Replace('$(TestSourceDir)', '$(ShenTestOut)/native/'))" />
+      <_ShenNativeLibrary Include="%(_ShenNativeFolder.Identity)*.so" />
+    </ItemGroup>
+    <Error Text="No native libraries in @(_ShenNativeFolder): run-runtime-tests.sh build builds them" Condition="'@(_ShenNativeLibrary)' == ''" />
+    <Copy SourceFiles="@(_ShenNativeLibrary)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
   <!-- One line per property, for run-runtime-tests.sh. -->
   <Target Name="ShenDescribe">
     <ItemGroup>

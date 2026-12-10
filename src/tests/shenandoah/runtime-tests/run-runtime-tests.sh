@@ -12,9 +12,10 @@
 #   matches the regular expression $SKIP (default: /GC/Stress/) are left out. As in the test tree,
 #   XUnitWrapperGenerator generates the Main of the C# tests from their [Fact] methods and filter
 #   attributes (ActiveIssue...); the IL tests without an entry point are libraries that
-#   ShenILRunner (tools/ILRunner.cs) runs. The projects are built $BATCH at a time (default 600).
-#   Needs network access to nuget.org and github.com (Microsoft.DotNet.XUnitExtensions is built
-#   from its sources).
+#   ShenILRunner (tools/ILRunner.cs) runs. The native test components (CMake) are built first, into
+#   <out dir>/native. The projects are built $BATCH at a time (default 600). Needs network access
+#   to nuget.org and github.com (Microsoft.DotNet.XUnitExtensions is built from its sources), and
+#   cmake and clang.
 # run: runs every built test (priority <= $PRIORITY, default 0) with the VAR=value settings,
 #   $JOBS at a time (default 2), each with a timeout of $TIMEOUT seconds (default 600; the
 #   long-running GC tests are skipped unless $LONG=1; $FILTER and $FILTER_OUT select test paths by
@@ -74,6 +75,23 @@ build_tools() {
         "-p:BaseIntermediateOutputPath=$tools/obj/ilrunner/" -o "$tools/ilrunner"
 }
 
+# The native test components (the CMake projects under src/tests, e.g. the P/Invoke targets of
+# JIT/jit64/hfa), as the test tree builds them (src/tests/build.sh: build_native), into
+# <out>/native, a tree like src/tests; each test copies the libraries of its CMakeProjectReference
+# from there (Directory.Build.targets). Needs cmake and clang, as the runtime build.
+build_native() {
+    if [[ ! -e "$repo/artifacts/obj/_version.c" ]]; then
+        "$repo/eng/native/version/copy_version_files.sh"
+    fi
+    mkdir -p "$out/native"
+    if ! "$repo/eng/native/gen-buildsys.sh" "$tests" "$out/native" x64 linux clang Release "" > "$out/native.log" 2>&1 ||
+       ! make -C "$out/native" -j "$(nproc)" >> "$out/native.log" 2>&1; then
+        echo "the native test components failed to build (see native.log)" >&2
+        return 1
+    fi
+    echo "$(find "$out/native" -name "*.so" | wc -l) native test libraries"
+}
+
 # The IL projects none of whose sources has an .entrypoint (their tests are [Fact] methods).
 il_libraries() {
     local p dir src found
@@ -105,6 +123,7 @@ cmd_build() {
     echo "$(wc -l < "$out/projects.txt") projects"
 
     build_tools
+    build_native
 
     # The IL projects use the MSBuild SDK Microsoft.NET.Sdk.IL (version in global.json). The SDK
     # resolver looks for it in the feeds of the repository NuGet.config (dnceng), but takes it
