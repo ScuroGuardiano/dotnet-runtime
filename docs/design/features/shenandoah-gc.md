@@ -1256,6 +1256,20 @@ identycznego binarium) różni się o ≤1% dla tablicy i listy, ale dla drzewa 
   skompilowana w MinOpts (poprawnie, tylko wolniej). Pozostałe 171 obrazów jest identycznych z
   obrazami JIT-u z poprawką, a pomiarów startu to nie dotyczy (Quic nie jest ładowany).
 
+
+**Testy** z frameworkiem skompilowanym z `JitLoadRefBarrierHoistState=1`:
+- Framework Checked JIT-em: 172/172 obrazów bez assertów. Release: 172/172, z czego 37 różni się
+  od obrazów bez przełącznika, a łączny rozmiar jest ten sam (67 547 292 B).
+- Smoke (`LRB_FRAMEWORK`): 66/66. `r2r/run-r2r-statics.sh`: 4/4.
+- `LrbSmoke` skompilowany R2R z przełącznikiem (7 z 498 barier z adresem z rejestru, w pętlach
+  `Arrays`, `Atomics`, `BulkCopies` i async `MoveNext`) uruchomiony z `TieredCompilation=0` pod
+  współbieżnym Shenandoah z `GCShenVerify` i agresywną heurystyką, w 4 trybach (ciągłe cykle,
+  `PhaseDelayMs=2`, `GCgen0size=0x80000`, oba naraz): exit 100, wynik jak bez przełącznika.
+- `src/tests/GC`: Shenandoah 175 PASS / 28 SKIP; verify 174 PASS / 1 FAIL
+  (`GCHandleCollector/Usage`) / 28 SKIP, jak w etapie 13.
+- `src/tests/JIT` w trybie verify: 6474 PASS / 6 FAIL / 146 SKIP, dokładnie te same testy co w
+  etapie 13.
+
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
