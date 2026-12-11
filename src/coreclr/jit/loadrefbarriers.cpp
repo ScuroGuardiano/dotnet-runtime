@@ -139,31 +139,288 @@ static bool lrbNeedsBarrier(Compiler* comp, GenTree* node)
 // gtNewLoadRefBarrierCall: Create a call to the load reference barrier helper.
 //
 // Arguments:
-//    obj - the object reference (TYP_REF)
+//    obj   - the object reference (TYP_REF)
+//    state - with Compiler::compLoadRefBarrierUsesStateCell, the address of the GC state word
+//            (TYP_I_IMPL, see LrbStateHoisting), passed in REG_LOAD_REF_BARRIER_STATE; or nullptr:
+//            the inline check then loads it from its cell (genLoadRefBarrierFastPath)
 //
 // Return Value:
 //    The (unmorphed) call. Its argument is passed in the register of the result
 //    where the helper has a custom calling convention (see REG_LOAD_REF_BARRIER_OBJ).
 //
-GenTreeCall* Compiler::gtNewLoadRefBarrierCall(GenTree* obj)
+GenTreeCall* Compiler::gtNewLoadRefBarrierCall(GenTree* obj, GenTree* state)
 {
     assert(obj->TypeIs(TYP_REF));
     GenTreeCall* call = gtNewHelperCallNode(CORINFO_HELP_LOAD_REF_BARRIER, TYP_REF);
     call->gtArgs.PushFront(this, NewCallArg::Primitive(obj).WellKnown(WellKnownArg::LoadRefBarrierObject));
+
+    if (state != nullptr)
+    {
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+        assert(compLoadRefBarrierUsesStateCell() && state->TypeIs(TYP_I_IMPL));
+        call->gtArgs.PushBack(this, NewCallArg::Primitive(state).WellKnown(WellKnownArg::LoadRefBarrierState));
+#else
+        unreached();
+#endif
+    }
+
     return call;
 }
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+//------------------------------------------------------------------------
+// gtNewLoadRefBarrierStateAddr: Create the load of the address of the GC state word from its
+// cell (CORINFO_EE_INFO::gcLoadBarrierStateIndirection, see compLoadRefBarrierUsesStateCell).
+//
+// Return Value:
+//    The TYP_I_IMPL indirection. The runtime fills the cell before any code of the image runs
+//    and never changes it, so the load is invariant and cannot fault.
+//
+GenTree* Compiler::gtNewLoadRefBarrierStateAddr()
+{
+    assert(compLoadRefBarrierUsesStateCell());
+    size_t const cell = (size_t)eeGetEEInfo()->gcLoadBarrierStateIndirection;
+    return gtNewIndOfIconHandleNode(TYP_I_IMPL, cell, GTF_ICON_CONST_PTR);
+}
+
+//------------------------------------------------------------------------
+// LrbStateHoisting: Chooses the loops whose barriers take the address of the GC state word
+// from a local set in the preheader, instead of loading it from its cell at every barrier.
+//
+// Without it, every barrier of ahead-of-time code loads the address with "mov r11, [rip+cell]".
+// The address never changes (unlike the state word it points to, which the barrier must read
+// each time), so in a loop without any other call the register allocator keeps it in a
+// register for the whole loop, and each barrier only copies it to REG_LOAD_REF_BARRIER_STATE
+// ("mov r11, reg", no memory access) before the "test byte ptr [r11], mask". The barrier call
+// kills REG_LOAD_REF_BARRIER_STATE (compHelperCallKillSet), so the local cannot stay in it.
+//
+// A loop qualifies when it:
+//   - contains no other call, nor anything else that kills the caller-saved registers, such
+//     as a write barrier (MayKillRegisters): the local would then need a callee-saved
+//     register, saved and restored by the method, or the stack, no better than the cell;
+//   - has a preheader: a single entry edge from a BBJ_ALWAYS block that jumps to the
+//     header, in the same EH region (loops are no longer kept canonical at this point,
+//     so a loop may have lost it, and then it does not qualify);
+//   - lies entirely in the EH region of its header (a local live into a handler would
+//     be kept on the stack).
+// A barrier then uses the local of the outermost qualifying loop around it, which covers
+// the inner loops too. Every other barrier takes no such argument: its inline check loads the
+// address from the cell itself (genLoadRefBarrierFastPath), so their code does not change.
+//
+// Off by default (JitLoadRefBarrierHoistState): in the measurements of
+// docs/design/features/shenandoah-gc.md (stage 14) such loops got slower, not faster.
+//
+class LrbStateHoisting
+{
+    Compiler*              m_comp;
+    FlowGraphNaturalLoops* m_loops       = nullptr;
+    BlockToNaturalLoopMap* m_blockToLoop = nullptr;
+    bool*                  m_qualifies   = nullptr;
+    unsigned*              m_stateLocal  = nullptr;
+
+    bool MayKillRegisters(GenTree* node);
+    bool Qualifies(FlowGraphNaturalLoop* loop);
+
+public:
+    explicit LrbStateHoisting(Compiler* comp)
+        : m_comp(comp)
+    {
+    }
+
+    void     Analyze();
+    unsigned GetStateLocal(BasicBlock* block);
+};
+
+//------------------------------------------------------------------------
+// LrbStateHoisting::MayKillRegisters: May the node become a call, or another instruction
+// that kills the caller-saved registers or needs fixed ones?
+//
+// Arguments:
+//    node - the node
+//
+// Return Value:
+//    True for calls (also the intrinsics rationalization turns into calls), stores of object
+//    references that may need a write barrier (a helper call that kills the caller-saved
+//    registers) and block stores (helper calls, write barriers, "rep" instructions).
+//
+bool LrbStateHoisting::MayKillRegisters(GenTree* node)
+{
+    if (node->IsCall())
+    {
+        return true;
+    }
+
+    if (node->OperIs(GT_INTRINSIC) && m_comp->IsIntrinsicImplementedByUserCall(node->AsIntrinsic()->gtIntrinsicName))
+    {
+        return true;
+    }
+
+    if (node->OperIs(GT_STOREIND))
+    {
+        GenTreeStoreInd* const store = node->AsStoreInd();
+        return store->TypeIs(TYP_REF) && !store->Data()->IsIntegralConst(0) && !lrbIsLocalAddress(store->Addr()) &&
+               ((store->gtFlags & GTF_IND_TGT_NOT_HEAP) == 0);
+    }
+
+    return node->OperIs(GT_STORE_BLK) || (node->OperIsLocalStore() && node->TypeIs(TYP_STRUCT));
+}
+
+//------------------------------------------------------------------------
+// LrbStateHoisting::Qualifies: Can the barriers of the loop use a local set in its preheader?
+//
+// Arguments:
+//    loop - the loop
+//
+// Return Value:
+//    True if so (see the class comment).
+//
+bool LrbStateHoisting::Qualifies(FlowGraphNaturalLoop* loop)
+{
+    BasicBlock* const header = loop->GetHeader();
+
+    if (loop->EntryEdges().size() != 1)
+    {
+        return false;
+    }
+
+    BasicBlock* const preheader = loop->EntryEdge(0)->getSourceBlock();
+    if (!preheader->KindIs(BBJ_ALWAYS) || !preheader->TargetIs(header) ||
+        !BasicBlock::sameEHRegion(preheader, header))
+    {
+        return false;
+    }
+
+    BasicBlockVisit const result = loop->VisitLoopBlocks([this, header](BasicBlock* block) {
+        if (!BasicBlock::sameEHRegion(block, header))
+        {
+            return BasicBlockVisit::Abort;
+        }
+
+        for (Statement* const stmt : block->Statements())
+        {
+            for (GenTree* const node : stmt->TreeList())
+            {
+                if (MayKillRegisters(node))
+                {
+                    return BasicBlockVisit::Abort;
+                }
+            }
+        }
+
+        return BasicBlockVisit::Continue;
+    });
+
+    return result == BasicBlockVisit::Continue;
+}
+
+//------------------------------------------------------------------------
+// LrbStateHoisting::Analyze: Find the loops (before any barrier is inserted).
+//
+void LrbStateHoisting::Analyze()
+{
+    if ((JitConfig.JitLoadRefBarrierHoistState() == 0) || !m_comp->compLoadRefBarrierUsesStateCell() ||
+        !m_comp->opts.OptimizationEnabled() || !m_comp->fgHasLoops)
+    {
+        return;
+    }
+
+    // Use the flow graph annotations if they are there; they stay valid, since the phase does
+    // not change the flow graph.
+    FlowGraphDfsTree* dfs = m_comp->m_dfsTree;
+    if (dfs == nullptr)
+    {
+        dfs = m_comp->fgComputeDfs();
+    }
+
+    if (!dfs->HasCycle())
+    {
+        return;
+    }
+
+    m_loops = ((m_comp->m_loops != nullptr) && (m_comp->m_loops->GetDfsTree() == dfs))
+                  ? m_comp->m_loops
+                  : FlowGraphNaturalLoops::Find(dfs);
+    if (m_loops->NumLoops() == 0)
+    {
+        m_loops = nullptr;
+        return;
+    }
+
+    m_blockToLoop = BlockToNaturalLoopMap::Build(m_loops);
+    m_qualifies   = new (m_comp, CMK_Loops) bool[m_loops->NumLoops()];
+    m_stateLocal  = new (m_comp, CMK_Loops) unsigned[m_loops->NumLoops()];
+
+    for (FlowGraphNaturalLoop* const loop : m_loops->InReversePostOrder())
+    {
+        m_qualifies[loop->GetIndex()]  = Qualifies(loop);
+        m_stateLocal[loop->GetIndex()] = BAD_VAR_NUM;
+        JITDUMP("Load reference barrier state: " FMT_LP " %s\n", loop->GetIndex(),
+                m_qualifies[loop->GetIndex()] ? "qualifies" : "does not qualify");
+    }
+}
+
+//------------------------------------------------------------------------
+// LrbStateHoisting::GetStateLocal: Get the local that holds the address of the GC state word
+// for a barrier in a block, setting it in the preheader of its loop on first use.
+//
+// Arguments:
+//    block - the block of the barrier
+//
+// Return Value:
+//    The TYP_I_IMPL local, or BAD_VAR_NUM if the barrier loads the address from its cell.
+//
+unsigned LrbStateHoisting::GetStateLocal(BasicBlock* block)
+{
+    if (m_loops == nullptr)
+    {
+        return BAD_VAR_NUM;
+    }
+
+    FlowGraphNaturalLoop* target = nullptr;
+    for (FlowGraphNaturalLoop* loop = m_blockToLoop->GetLoop(block); loop != nullptr; loop = loop->GetParent())
+    {
+        if (m_qualifies[loop->GetIndex()])
+        {
+            target = loop;
+        }
+    }
+
+    if (target == nullptr)
+    {
+        return BAD_VAR_NUM;
+    }
+
+    unsigned& lclNum = m_stateLocal[target->GetIndex()];
+    if (lclNum == BAD_VAR_NUM)
+    {
+        lclNum                            = m_comp->lvaGrabTemp(false DEBUGARG("load reference barrier state"));
+        m_comp->lvaTable[lclNum].lvType   = TYP_I_IMPL;
+        BasicBlock* const preheader       = target->EntryEdge(0)->getSourceBlock();
+        GenTree* const    store           = m_comp->gtNewTempStore(lclNum, m_comp->gtNewLoadRefBarrierStateAddr());
+        Statement* const  stmt            = m_comp->fgNewStmtFromTree(store);
+        m_comp->fgInsertStmtAtEnd(preheader, stmt);
+        JITDUMP("Load reference barrier state of " FMT_LP " in V%02u, set in " FMT_BB "\n", target->GetIndex(), lclNum,
+                preheader->bbNum);
+    }
+
+    return lclNum;
+}
+#endif // TARGET_AMD64 && UNIX_AMD64_ABI
 
 //------------------------------------------------------------------------
 // fgInsertLoadReferenceBarrierBefore: Insert "lclNum = LOAD_REF_BARRIER(lclNum)" before a statement.
 //
 // Arguments:
-//    block     - the block
-//    stmt      - the statement to insert before
-//    lclNum    - TYP_REF local holding the reference
+//    block       - the block
+//    stmt        - the statement to insert before
+//    lclNum      - TYP_REF local holding the reference
+//    stateLclNum - TYP_I_IMPL local holding the address of the GC state word (see
+//                  LrbStateHoisting), or BAD_VAR_NUM
 //
-void Compiler::fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum)
+void Compiler::fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum, unsigned stateLclNum)
 {
-    GenTreeCall* call = gtNewLoadRefBarrierCall(gtNewLclvNode(lclNum, TYP_REF));
+    GenTree* const state = (stateLclNum == BAD_VAR_NUM) ? nullptr : gtNewLclvNode(stateLclNum, TYP_I_IMPL);
+    GenTreeCall*   call  = gtNewLoadRefBarrierCall(gtNewLclvNode(lclNum, TYP_REF), state);
     fgMorphArgs(call);
 
     Statement* barrierStmt = fgNewStmtFromTree(gtNewTempStore(lclNum, call), stmt->GetDebugInfo());
@@ -193,6 +450,20 @@ PhaseStatus Compiler::fgInsertLoadReferenceBarriers()
 
     bool     modified    = false;
     unsigned fixupRefTmp = BAD_VAR_NUM;
+
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    LrbStateHoisting stateHoisting(this);
+    stateHoisting.Analyze();
+#endif
+
+    // The local holding the address of the GC state word for a barrier in the block, if any.
+    auto stateLocal = [&](BasicBlock* block) -> unsigned {
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+        return stateHoisting.GetStateLocal(block);
+#else
+        return BAD_VAR_NUM;
+#endif
+    };
 
     for (BasicBlock* const block : Blocks())
     {
@@ -245,7 +516,7 @@ PhaseStatus Compiler::fgInsertLoadReferenceBarriers()
                     // The split may have replaced operands of the load (e.g. a call computing
                     // the address) with locals: recompute the side effect flags.
                     gtUpdateStmtSideEffects(loadStmt);
-                    fgInsertLoadReferenceBarrierBefore(block, stmt, tmpNum);
+                    fgInsertLoadReferenceBarrierBefore(block, stmt, tmpNum, stateLocal(block));
 
                     *loadUse = gtNewLclvNode(tmpNum, TYP_REF);
                 }
@@ -285,7 +556,7 @@ PhaseStatus Compiler::fgInsertLoadReferenceBarriers()
                                            fgNewStmtFromTree(gtNewTempStore(fixupRefTmp, slotLoad),
                                                              stmt->GetDebugInfo()));
 
-                        fgInsertLoadReferenceBarrierBefore(block, stmt, fixupRefTmp);
+                        fgInsertLoadReferenceBarrierBefore(block, stmt, fixupRefTmp, stateLocal(block));
 
                         GenTree* const slotStore =
                             gtNewStoreLclFldNode(structTmpNum, TYP_REF, offset, gtNewLclvNode(fixupRefTmp, TYP_REF));

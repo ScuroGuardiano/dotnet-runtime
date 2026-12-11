@@ -1593,6 +1593,11 @@ regNumber CallArgs::GetCustomRegister(Compiler* comp, CorInfoCallConvExtension c
         // The load reference barrier takes the reference in the register it returns it in.
         case WellKnownArg::LoadRefBarrierObject:
             return REG_LOAD_REF_BARRIER_OBJ;
+
+        // The address of the GC state word for the inline check of the barrier, see
+        // Compiler::compLoadRefBarrierUsesStateCell. The helper ignores and preserves it.
+        case WellKnownArg::LoadRefBarrierState:
+            return REG_LOAD_REF_BARRIER_STATE;
 #endif
 
 #ifdef SWIFT_SUPPORT
@@ -13141,6 +13146,8 @@ const char* Compiler::gtGetWellKnownArgNameForArgMsg(WellKnownArg arg)
             return "async susp";
         case WellKnownArg::LoadRefBarrierObject:
             return "lrb obj";
+        case WellKnownArg::LoadRefBarrierState:
+            return "lrb state";
         default:
             return nullptr;
     }

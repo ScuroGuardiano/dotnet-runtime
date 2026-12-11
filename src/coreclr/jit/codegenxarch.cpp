@@ -6391,9 +6391,12 @@ void CodeGen::genCall(GenTreeCall* call)
 //     call  qword ptr [rip+CORINFO_HELP_LOAD_REF_BARRIER]
 //   DONE:
 //
+// In a loop the call may instead take the address in that register already
+// (WellKnownArg::LoadRefBarrierState, see LrbStateHoisting): the "mov" is left out then.
+//
 // Every register but RAX (and R11 in the second form) may be live here, so when the state
-// word is not within reach of a 32-bit displacement, or the call target needs R11, the helper
-// is called unconditionally (it checks the state itself).
+// word or its cell is not within reach of a 32-bit displacement, or the call target needs R11,
+// the helper is called unconditionally (it checks the state itself).
 //
 // Arguments:
 //    call - the call node
@@ -6409,12 +6412,18 @@ BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
         return nullptr;
     }
 
-    const CORINFO_EE_INFO* const eeInfo   = compiler->eeGetEEInfo();
-    bool const                   viaCell  = compiler->compLoadRefBarrierUsesStateCell();
+    const CORINFO_EE_INFO* const eeInfo  = compiler->eeGetEEInfo();
+    bool const                   viaCell = compiler->compLoadRefBarrierUsesStateCell();
     if (!viaCell && ((eeInfo->gcLoadBarrierState == nullptr) || (eeInfo->gcLoadBarrierStateMask == 0)))
     {
         return nullptr;
     }
+
+    // The address of the state word in REG_LOAD_REF_BARRIER_STATE already (LrbStateHoisting)?
+    CallArg* const stateArg = call->gtArgs.FindWellKnownArg(WellKnownArg::LoadRefBarrierState);
+    noway_assert((stateArg == nullptr) ||
+                 (viaCell && stateArg->AbiInfo.HasExactlyOneRegisterSegment() &&
+                  (stateArg->AbiInfo.Segment(0).GetRegister() == REG_LOAD_REF_BARRIER_STATE)));
 
     // Only a direct call, or, with the state cell, an indirect one through a memory operand
     // that does not use the scratch register (the cell of the helper in ahead-of-time code).
@@ -6432,10 +6441,11 @@ BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
         }
     }
 
-    // The only argument in the register of the result.
-    noway_assert(call->TypeIs(TYP_REF) && (call->gtArgs.CountArgs() == 1));
+    // The reference in the register of the result, and possibly the address of the state word.
+    noway_assert(call->TypeIs(TYP_REF) && (call->gtArgs.CountArgs() == ((stateArg != nullptr) ? 2u : 1u)));
     const ABIPassingInformation& abiInfo = call->gtArgs.GetArgByIndex(0)->AbiInfo;
-    noway_assert(abiInfo.HasExactlyOneRegisterSegment() &&
+    noway_assert((call->gtArgs.GetArgByIndex(0)->GetWellKnownArg() == WellKnownArg::LoadRefBarrierObject) &&
+                 abiInfo.HasExactlyOneRegisterSegment() &&
                  (abiInfo.Segment(0).GetRegister() == REG_LOAD_REF_BARRIER_OBJ) &&
                  (REG_LOAD_REF_BARRIER_OBJ == REG_INTRET));
 
@@ -6445,17 +6455,21 @@ BasicBlock* CodeGen::genLoadRefBarrierFastPath(GenTreeCall* call)
     if (viaCell)
     {
         // The call kills the register (compHelperCallKillSet), so it holds nothing live here
-        // but, possibly, the target of the call, checked above.
+        // but, possibly, the address of the state word or the target of the call, checked above.
         static_assert(REG_LOAD_REF_BARRIER_STATE != REG_LOAD_REF_BARRIER_OBJ, "The register holds the reference");
         assert((compiler->compHelperCallKillSet(CORINFO_HELP_LOAD_REF_BARRIER) & RBM_LOAD_REF_BARRIER_STATE) != 0);
 
-        size_t const cell = (size_t)eeInfo->gcLoadBarrierStateIndirection;
-        if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(cell))
+        if (stateArg == nullptr)
         {
-            return nullptr;
+            size_t const cell = (size_t)eeInfo->gcLoadBarrierStateIndirection;
+            if (!genCodeIndirAddrCanBeEncodedAsPCRelOffset(cell))
+            {
+                return nullptr;
+            }
+
+            GetEmitter()->emitIns_R_AI(INS_mov, EA_PTR_DSP_RELOC, REG_LOAD_REF_BARRIER_STATE, (ssize_t)cell);
         }
 
-        GetEmitter()->emitIns_R_AI(INS_mov, EA_PTR_DSP_RELOC, REG_LOAD_REF_BARRIER_STATE, (ssize_t)cell);
         GetEmitter()->emitIns_I_AR(INS_test, testSize, (int)mask, REG_LOAD_REF_BARRIER_STATE, 0);
     }
     else

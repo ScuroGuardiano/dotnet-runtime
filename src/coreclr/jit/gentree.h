@@ -4670,6 +4670,7 @@ enum class WellKnownArg : unsigned
     RuntimeMethodHandle,
     AsyncSuspendedIndicator,
     LoadRefBarrierObject,
+    LoadRefBarrierState,
 };
 
 #ifdef DEBUG

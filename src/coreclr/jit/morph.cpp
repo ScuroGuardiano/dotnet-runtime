@@ -682,6 +682,8 @@ const char* getWellKnownArgName(WellKnownArg arg)
             return "AsyncSuspendedIndicator";
         case WellKnownArg::LoadRefBarrierObject:
             return "LoadRefBarrierObject";
+        case WellKnownArg::LoadRefBarrierState:
+            return "LoadRefBarrierState";
     }
 
     return "N/A";

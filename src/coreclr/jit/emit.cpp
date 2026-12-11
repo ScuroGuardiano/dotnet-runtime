@@ -10614,6 +10614,7 @@ regMaskTP emitter::emitGetGCRegsKilledByNoGCCall(CorInfoHelpFunc helper)
 
 #if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
         case CORINFO_HELP_LOAD_REF_BARRIER:
+            // Must match compHelperCallKillSet.
             result = emitComp->compLoadRefBarrierUsesStateCell()
                          ? (RBM_LOAD_REF_BARRIER_GCTRASH | RBM_LOAD_REF_BARRIER_STATE)
                          : RBM_LOAD_REF_BARRIER_GCTRASH;

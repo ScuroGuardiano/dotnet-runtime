@@ -2541,6 +2541,7 @@ class Compiler
     friend class MorphCopyBlockHelper;
     friend class SharedTempsScope;
     friend class CallArgs;
+    friend class LrbStateHoisting;
     friend class IndirectCallTransformer;
     friend class ProfileSynthesis;
     friend class LocalsUseVisitor;
@@ -6049,8 +6050,11 @@ public:
     BasicBlock* fgCreateGCPoll(GCPollType pollType, BasicBlock* block);
 
     PhaseStatus fgInsertLoadReferenceBarriers();
-    void        fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum);
-    GenTreeCall* gtNewLoadRefBarrierCall(GenTree* obj);
+    void        fgInsertLoadReferenceBarrierBefore(BasicBlock* block, Statement* stmt, unsigned lclNum, unsigned stateLclNum);
+    GenTreeCall* gtNewLoadRefBarrierCall(GenTree* obj, GenTree* state = nullptr);
+#if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
+    GenTree* gtNewLoadRefBarrierStateAddr();
+#endif
 
     BasicBlock* fgFirstBlockOfHandler(BasicBlock* block);
 
@@ -10709,8 +10713,8 @@ public:
 
 #if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
     // True if the inline check of CORINFO_HELP_LOAD_REF_BARRIER reaches the GC state word
-    // through CORINFO_EE_INFO::gcLoadBarrierStateIndirection (ahead-of-time code), with its
-    // address in REG_LOAD_REF_BARRIER_STATE, which every barrier call then kills.
+    // through CORINFO_EE_INFO::gcLoadBarrierStateIndirection (ahead-of-time code): every barrier
+    // call then takes the address of the state word as WellKnownArg::LoadRefBarrierState.
     bool compLoadRefBarrierUsesStateCell();
 #endif
 

@@ -590,6 +590,11 @@ OPT_CONFIG_INTEGER(JitOptimizeAwait, "JitOptimizeAwait", 1) // Perform optimizat
 // If zero, always call the load reference barrier helper (do not check the GC state inline).
 RELEASE_CONFIG_INTEGER(JitLoadRefBarrierFastPath, "JitLoadRefBarrierFastPath", 1)
 
+// If nonzero, ahead-of-time code with load reference barriers loads the address of the GC state word
+// once before loops without calls (see LrbStateHoisting in loadrefbarriers.cpp). Off by default:
+// slower in the measurements of docs/design/features/shenandoah-gc.md (stage 14).
+RELEASE_CONFIG_INTEGER(JitLoadRefBarrierHoistState, "JitLoadRefBarrierHoistState", 0)
+
 RELEASE_CONFIG_INTEGER(JitEnableOptRepeat, "JitEnableOptRepeat", 1) // If zero, do not allow JitOptRepeat
 RELEASE_CONFIG_METHODSET(JitOptRepeat, "JitOptRepeat")            // Runs optimizer multiple times on specified methods
 RELEASE_CONFIG_INTEGER(JitOptRepeatCount, "JitOptRepeatCount", 2) // Number of times to repeat opts when repeating

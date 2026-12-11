@@ -756,6 +756,10 @@ regMaskTP Compiler::compHelperCallKillSet(CorInfoHelpFunc helper)
 
 #if defined(TARGET_AMD64) && defined(UNIX_AMD64_ABI)
         case CORINFO_HELP_LOAD_REF_BARRIER:
+            // With the state cell the call takes the address of the state word in
+            // REG_LOAD_REF_BARRIER_STATE. The helper preserves the register, but the call
+            // kills it nevertheless: this keeps the register allocator from holding other
+            // values in it across barriers, which the next barrier would make it spill.
             return compLoadRefBarrierUsesStateCell() ? (RBM_LOAD_REF_BARRIER_TRASH | RBM_LOAD_REF_BARRIER_STATE)
                                                      : RBM_LOAD_REF_BARRIER_TRASH;
 #endif
