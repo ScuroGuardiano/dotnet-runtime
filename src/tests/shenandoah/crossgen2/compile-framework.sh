@@ -14,12 +14,16 @@
 #   CROSSGEN2   crossgen2.dll (default: artifacts/bin/coreclr/linux.x64.Release/crossgen2/crossgen2.dll,
 #               see build-crossgen2.sh)
 #   JOBS        assemblies compiled in parallel (default: nproc)
+#   MIBC        profile data (.mibc) to compile with, as the official build does
+#               (-m <file> --embed-pgo-data): StandardOptimizationData.mibc, see get-mibc.sh
+#   BARRIERS    0: compile without load reference barriers (for comparisons with the
+#               official framework; default 1)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
 if [[ $# -lt 2 ]]; then
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 fx=$(cd "$1" && pwd)
@@ -27,6 +31,15 @@ out=$(mkdir -p "$2" && cd "$2" && pwd)
 shift 2
 crossgen2=${CROSSGEN2:-$repo/artifacts/bin/coreclr/linux.x64.Release/crossgen2/crossgen2.dll}
 jobs=${JOBS:-$(nproc)}
+barriers=${BARRIERS:-1}
+mibc=
+if [[ -n "${MIBC:-}" ]]; then
+    if [[ ! -f "$MIBC" ]]; then
+        echo "error: $MIBC not found" >&2
+        exit 1
+    fi
+    mibc="$(cd "$(dirname "$MIBC")" && pwd)/$(basename "$MIBC")"
+fi
 
 if [[ ! -f "$crossgen2" ]]; then
     echo "error: $crossgen2 not found (see build-crossgen2.sh)" >&2
@@ -41,7 +54,14 @@ compile_one() {
     local dll=$1 name
     name=$(basename "$dll" .dll)
     # One thread per assembly: the assemblies are compiled in parallel.
-    if dotnet "$crossgen2" -r "$fx/*.dll" --targetos linux --targetarch x64 -O --load-reference-barriers \
+    local options=(--targetos linux --targetarch x64 -O)
+    if [[ "$barriers" != 0 ]]; then
+        options+=(--load-reference-barriers)
+    fi
+    if [[ -n "$mibc" ]]; then
+        options+=(-m "$mibc" --embed-pgo-data)
+    fi
+    if dotnet "$crossgen2" -r "$fx/*.dll" "${options[@]}" \
         --parallelism 1 "${@:2}" "$dll" -o "$out/$name.dll" > "$out/$name.log" 2>&1; then
         rm -f "$out/$name.log"
         echo "ok      $name"
@@ -51,7 +71,7 @@ compile_one() {
     fi
 }
 export -f compile_one
-export crossgen2 fx out
+export crossgen2 fx out barriers mibc
 
 ls "$fx"/*.dll | xargs -P "$jobs" -I{} bash -c 'compile_one "$@"' _ {} "$@" | sort > "$out/compile.txt"
 

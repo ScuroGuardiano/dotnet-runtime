@@ -1,11 +1,12 @@
 <Project>
   <!--
-    Replaces the repository Directory.Build.props (Arcade) when crossgen2 is built with a plain
-    .NET SDK by build-crossgen2.sh: the properties the crossgen2 projects use, with the values of
-    eng/Versions.props and eng/Version.Details.props.
+    Replaces the repository Directory.Build.props (Arcade) when crossgen2 and dotnet-pgo are built
+    with a plain .NET SDK by build-crossgen2.sh and build-dotnet-pgo.sh: the properties their
+    projects use, with the values of eng/Versions.props and eng/Version.Details.props.
   -->
   <PropertyGroup>
     <NetCoreAppToolCurrent>net10.0</NetCoreAppToolCurrent>
+    <NetCoreAppMinimum>net8.0</NetCoreAppMinimum>
     <ShenRepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', '..', '..'))</ShenRepoRoot>
     <LibrariesProjectRoot>$([MSBuild]::NormalizeDirectory('$(ShenRepoRoot)', 'src', 'libraries'))</LibrariesProjectRoot>
     <CoreClrProjectRoot>$([MSBuild]::NormalizeDirectory('$(ShenRepoRoot)', 'src', 'coreclr'))</CoreClrProjectRoot>
@@ -28,6 +29,9 @@
     <SystemCommandLineVersion>2.0.13</SystemCommandLineVersion>
     <StaticCsVersion>0.2.0</StaticCsVersion>
     <MicrosoftDiaSymReaderVersion>2.0.0</MicrosoftDiaSymReaderVersion>
+    <TraceEventVersion>3.1.16</TraceEventVersion>
+    <SystemReflectionMetadataVersion>10.0.13</SystemReflectionMetadataVersion>
+    <SystemRuntimeCompilerServicesUnsafeVersion>6.1.2</SystemRuntimeCompilerServicesUnsafeVersion>
 
     <!-- Set by build-crossgen2.sh: the native libraries (libjitinterface, libclrjit_*) and the output. -->
     <CoreCLRArtifactsPath Condition="'$(CoreCLRArtifactsPath)' != '' and !HasTrailingSlash('$(CoreCLRArtifactsPath)')">$(CoreCLRArtifactsPath)/</CoreCLRArtifactsPath>

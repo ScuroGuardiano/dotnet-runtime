@@ -156,8 +156,16 @@ zapisuje decyzję dla każdego modułu (`load reference barriers do not match th
 # crossgen2 z tego repozytorium, zwykłym SDK i z nuget.org (bez Arcade); potrzebuje
 # libjitinterface_x64.so i libclrjit_unix_x64_x64.so z buildu natywnego (nagłówek skryptu)
 src/tests/shenandoah/crossgen2/build-crossgen2.sh
-# framework 10.0.15 z barierami (~75 s na 4 rdzeniach; wejście może już być R2R)
-src/tests/shenandoah/crossgen2/compile-framework.sh /opt/dotnet/shared/Microsoft.NETCore.App/10.0.15 /tmp/fxlrb
+# dane PGO jak w oficjalnym buildzie: dotnet-pgo z tego repozytorium, paczka
+# optimization.linux-x64.MIBC.Runtime (wersja z eng/Version.Details.props) z publicznego feedu
+# dnceng, scalona do StandardOptimizationData.mibc; sieć musi przepuszczać pkgs.dev.azure.com
+# i host blobów, na który feed przekierowuje pobieranie (*.vsblob.vsassets.io)
+src/tests/shenandoah/crossgen2/build-dotnet-pgo.sh
+src/tests/shenandoah/crossgen2/get-mibc.sh /tmp/mibc
+# framework 10.0.15 z barierami (~75 s na 4 rdzeniach; wejście może już być R2R); z MIBC jak
+# oficjalny build (-m <mibc> --embed-pgo-data), bez MIBC bez danych PGO
+MIBC=/tmp/mibc/StandardOptimizationData.mibc \
+    src/tests/shenandoah/crossgen2/compile-framework.sh /opt/dotnet/shared/Microsoft.NETCore.App/10.0.15 /tmp/fxlrb
 # smoke także z tym frameworkiem (tryby r2r-*: obrazy przyjęte/odrzucone zgodnie z GC)
 LRB_FRAMEWORK=/tmp/fxlrb src/tests/shenandoah/run-smoke.sh /opt/dotnet artifacts/bin/coreclr/linux.x64.Release /tmp/lrbsmoke/LrbSmoke.dll
 # statyk-struktura spoza version bubble (fixup FieldAddress) pod współbieżnym GC;
