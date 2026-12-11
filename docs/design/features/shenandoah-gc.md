@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–12 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT, także w kodzie ReadyToRun z barierami z crossgen2; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–13 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT, także w kodzie ReadyToRun z barierami z crossgen2, kompilowanym z danymi PGO jak oficjalny framework; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -1016,7 +1016,7 @@ pasują do GC.
 
 - Start pod współbieżnym Shenandoah jest 2,8× szybszy.
 - Z pozostałych ~25 ms różnicy ~13 ms to brak danych PGO (oficjalny build kompiluje z `.mibc`).
-  Reszta to wywołania helpera bez fast path i praca współbieżnego GC.
+  Reszta to wywołania helpera bez fast path i praca współbieżnego GC. Dane PGO dodaje etap 13.
 - Z `TieredCompilation=0` (mediana z 10 uruchomień): ~120 ms zamiast ~530 ms.
 
 **Testy:**
@@ -1114,6 +1114,80 @@ cyklem, 1024 obiekty w cache, ns na element, mediana z 9 przebiegów):
 - `src/tests/JIT` w trybie verify (priorytet 0+1, 4 naraz): 6474 PASS / 6 FAIL / 146 SKIP,
   dokładnie te same testy co w etapie 11 (porażki jak ze stock GC).
 
+### Etap 13 — framework z barierami skompilowany z danymi PGO (`.mibc`, linux-x64)
+
+Oficjalny build kompiluje framework z profilami scenariuszy (statyczne PGO). Etap 11 ich nie
+miał, co dawało część różnicy w starcie względem oficjalnego frameworka. Teraz framework z
+barierami powstaje z tymi samymi danymi i tak samo jak w oficjalnym buildzie.
+
+- **Dane**: paczka `optimization.linux-x64.MIBC.Runtime` w wersji z `eng/Version.Details.props`
+  (`1.0.0-prerelease.26080.1`), z publicznego feedu dnceng `dotnet10-transport` (na nuget.org jej
+  nie ma).
+  - W paczce jest 6 profili scenariuszy: Adhoc, FirstTimeXP, FSharp, HelloWorld, OrchardCore i
+    TechEmpower.
+  - Feed przekierowuje pobieranie na host blobów (`*.vsblob.vsassets.io`), więc sieć sesji musi
+    przepuszczać oba hosty.
+- **Scalanie jak w `crossgen-corelib.proj`**: `dotnet-pgo merge --compressed false` daje
+  `StandardOptimizationData.mibc` (17,9 MB); wynik jest deterministyczny.
+  - dotnet-pgo jest budowany z tego repozytorium, zwykłym SDK i z nuget.org
+    (`crossgen2/build-dotnet-pgo.sh`, te same `build.props`/`build.targets` co crossgen2).
+  - `crossgen2/get-mibc.sh` pobiera paczkę i scala ją.
+- **Kompilacja jak w oficjalnym buildzie**: crossgen2 `-m StandardOptimizationData.mibc
+  --embed-pgo-data` (`crossgen-corelib.proj` dla CoreLib, `eng/codeOptimization.targets` dla
+  reszty frameworka). `compile-framework.sh` z `MIBC=<plik>`; `BARRIERS=0` kompiluje bez barier
+  do porównań.
+  - Profil wskazuje, co prekompilować, m.in. instancje generyczne. Daje też liczniki bloków i
+    profile klas (układ bloków, guarded devirtualization).
+  - `--embed-pgo-data` zapisuje profil w obrazie (sekcja `PgoInstrumentationData`), z którego
+    korzysta tier1 w runtime.
+- **Zgodność z oficjalnym buildem**: nasz crossgen2 *bez* barier, z tymi danymi, daje praktycznie
+  te same obrazy co oficjalne.
+  - CoreLib 15 566 848 B vs 15 577 896 B, `System.Linq` 686 592 B vs 696 656 B.
+  - Suma 172 assembly: 59,95 MB vs 61,63 MB; oficjalne pliki są dodatkowo podpisane.
+  - Start jest taki sam (tabela niżej).
+- **Rozmiar z barierami**: 67,5 MB zamiast 64,9 MB bez PGO, CoreLib 16,97 MB zamiast 15,69 MB.
+  Profil dodaje do obrazów metody, których bez niego nie ma, prawie wyłącznie instancje
+  generyczne: `System.Linq` ma 1533 skompilowane metody zamiast 1059 (generycznych 1483 zamiast
+  1010).
+- **JIT przy starcie** (Console + LINQ + `System.Text.Json`, `System.Runtime.JitInfo`,
+  deterministyczne):
+
+  | Framework | Metody kompilowane przez JIT | Bajty IL |
+  |---|---|---|
+  | oficjalny, stock GC | 137 | 8564 |
+  | **z barierami i PGO, Shenandoah współbieżny** | **137** | **8564** |
+  | z barierami bez PGO (etap 12), Shenandoah współbieżny | 257 | 12 891 |
+
+  Pod współbieżnym Shenandoah JIT kompiluje teraz przy starcie dokładnie te same metody co przy
+  oficjalnym frameworku ze stock GC.
+
+**Start aplikacji** (ta sama aplikacja, mediana z 80 naprzemiennych uruchomień):
+
+| Konfiguracja | Start | p25–p75 |
+|---|---|---|
+| oficjalny framework, stock GC | 77,3 ms | 70,5–85,5 |
+| nasz crossgen2 bez barier, z PGO, stock GC | 77,7 ms | 68,5–86,9 |
+| framework z barierami bez PGO (etap 12), Shenandoah współbieżny | 86,9 ms | 80,1–99,4 |
+| **framework z barierami i PGO, Shenandoah współbieżny** | **79,1 ms** | 72,8–87,7 |
+
+- Mediany różnic w parach: PGO −7,5 ms względem etapu 12; nasz build bez barier −1,2 ms względem
+  oficjalnego (szum).
+- Współbieżny Shenandoah startuje 5 ms wolniej niż oficjalny framework ze stock GC (mediana
+  różnic w parach; rozrzut ±10 ms). Przed etapem 11 (wszystko JIT) start trwał 284 ms.
+- Pozostała różnica to kod bariery w R2R (obrazy z barierami są o 13% większe niż bez nich,
+  przy tych samych danych PGO) i praca współbieżnego GC.
+
+**Testy:**
+- Kompilacja frameworka z PGO Checked JIT-em: 172/172 bez assertów.
+- `run-smoke.sh` z `LRB_FRAMEWORK` (framework z barierami i PGO) i Checked JIT: 66/66.
+- `r2r/run-r2r-statics.sh`: 4/4.
+- `src/tests/GC` (priorytet 0+1, bez GCSimulator, 2 testy naraz):
+  - Shenandoah: 175 PASS / 28 SKIP;
+  - verify: 174 PASS / 1 FAIL / 28 SKIP. Porażka to znowu `GCHandleCollector/Usage` (przypis ¹
+    etapu 8).
+- `src/tests/JIT` w trybie verify (priorytet 0+1, 4 naraz): 6474 PASS / 6 FAIL / 146 SKIP,
+  dokładnie te same testy co w etapie 12.
+
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
@@ -1124,5 +1198,4 @@ cyklem, 1024 obiekty w cache, ns na element, mediana z 9 przebiegów):
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
 6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`.
-7. Kompilacja frameworka z danymi PGO (`.mibc`) jak w oficjalnym buildzie; wyniesienie
-   `mov r11, [komórka]` bariery R2R z pętli (węzeł IR zamiast sekwencji w codegen).
+7. Wyniesienie `mov r11, [komórka]` bariery R2R z pętli (węzeł IR zamiast sekwencji w codegen).
