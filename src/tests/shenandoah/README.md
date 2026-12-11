@@ -166,6 +166,8 @@ src/tests/shenandoah/crossgen2/get-mibc.sh /tmp/mibc
 # oficjalny build (-m <mibc> --embed-pgo-data), bez MIBC bez danych PGO
 MIBC=/tmp/mibc/StandardOptimizationData.mibc \
     src/tests/shenandoah/crossgen2/compile-framework.sh /opt/dotnet/shared/Microsoft.NETCore.App/10.0.15 /tmp/fxlrb
+# dodatkowe opcje crossgen2 po katalogu wyjściowym, np. adres słowa stanu wczytywany przed
+# pętlami (etap 14, domyślnie wyłączone): ... /tmp/fxlrb --codegenopt JitLoadRefBarrierHoistState=1
 # smoke także z tym frameworkiem (tryby r2r-*: obrazy przyjęte/odrzucone zgodnie z GC)
 LRB_FRAMEWORK=/tmp/fxlrb src/tests/shenandoah/run-smoke.sh /opt/dotnet artifacts/bin/coreclr/linux.x64.Release /tmp/lrbsmoke/LrbSmoke.dll
 # statyk-struktura spoza version bubble (fixup FieldAddress) pod współbieżnym GC;

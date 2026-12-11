@@ -1,6 +1,6 @@
 # Shenandoah dla CoreCLR — plan (fork `dotnet/runtime`, baza `v10.0.15`)
 
-Status: **etapy 1–13 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT, także w kodzie ReadyToRun z barierami z crossgen2, kompilowanym z danymi PGO jak oficjalny framework; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
+Status: **etapy 1–14 ukończone** (bariery L1–L8, L10, L11 z inline fast path w JIT, także w kodzie ReadyToRun z barierami z crossgen2, kompilowanym z danymi PGO jak oficjalny framework, z opcjonalnym wczytaniem adresu słowa stanu przed pętlą; `libclrgcshen.so` z regionami, domyślnie współbieżnym markingiem, ewakuacją i update-refs, pacingiem alokacji, heurystyką adaptacyjną, wieloma wątkami GC i równoległym full GC jako fallbackiem; SATB odłożone; oficjalne testy `src/tests/GC` i `src/tests/JIT` przechodzą poza ograniczeniami środowiska i braku generacji; limit narzutu GC), patrz §6. Platforma docelowa prototypu: **linux-x64**.
 Pozostałe architektury: kod ma kompilować się wszędzie, ale tryb LRB jest odrzucany
 przy starcie poza linux-x64 (patrz „Bramka bezpieczeństwa").
 
@@ -122,6 +122,10 @@ je   DONE
 call qword ptr [rip+komórka helpera]
 DONE:
 ```
+
+W pętli bez wywołań JIT może zamiast tego wczytać adres raz przed pętlą i podać go barierze
+w R11 (etap 14, `JitLoadRefBarrierHoistState=1`; domyślnie wyłączone, bo w pomiarach było
+wolniej).
 
 ### 2.3 Bariera CAS
 
@@ -1188,6 +1192,70 @@ barierami powstaje z tymi samymi danymi i tak samo jak w oficjalnym buildzie.
 - `src/tests/JIT` w trybie verify (priorytet 0+1, 4 naraz): 6474 PASS / 6 FAIL / 146 SKIP,
   dokładnie te same testy co w etapie 12.
 
+### Etap 14 — adres słowa stanu wczytywany przed pętlą w kodzie R2R (linux-x64, domyślnie wyłączone)
+
+Bariera w kodzie R2R ładuje adres słowa stanu z komórki importu przy każdym wywołaniu
+(`mov r11, [rip+komórka]`, etap 12). Adres się nie zmienia, więc w pętli wystarczy go wczytać raz
+przed nią. Optymalizacja jest zrobiona i przetestowana, ale w pomiarach pętle zwolniły, więc
+domyślnie jest wyłączona. Włącza ją `JitLoadRefBarrierHoistState=1` (w crossgen2
+`--codegenopt JitLoadRefBarrierHoistState=1`). Wyłączona daje framework bajt w bajt identyczny
+z JIT-em etapu 13.
+
+- **IR**: wywołanie bariery w pętli z wyniesieniem dostaje drugi argument,
+  `WellKnownArg::LoadRefBarrierState`, przekazywany w R11 (`REG_LOAD_REF_BARRIER_STATE`). Reszta
+  barier go nie ma: inline check sam ładuje adres z komórki, więc ich kod się nie zmienia.
+- **Faza LRB** (`LrbStateHoisting`, `loadrefbarriers.cpp`) działa po optymalizacjach pętli, więc
+  sama wyznacza pętle (DFS i pętle naturalne; graf przepływu się nie zmienia). Pętla się
+  kwalifikuje, gdy:
+  - nie ma w niej wywołań ani niczego, co zabija rejestry caller-saved: bariery zapisu GC,
+    operacji blokowych, intrinsików zamienianych na wywołania;
+  - ma preheader, czyli jedną krawędź wejścia z bloku `BBJ_ALWAYS` w tym samym regionie EH;
+    po fazach pętli preheadery nie są już gwarantowane;
+  - leży cała w regionie EH nagłówka.
+
+  Bariery dostają lokal `TYP_I_IMPL` najbardziej zewnętrznej kwalifikującej się pętli wokół
+  nich. Lokal jest ustawiany w jej preheaderze ładowaniem komórki (`IND` niezmienny, bez faultu).
+- **Codegen**: z argumentem zostaje samo `test byte ptr [r11], 2`. R11 nadal jest w kill secie
+  bariery, choć helper go zachowuje. Pierwsza wersja podawała adres każdej barierze i nie
+  miała tego killa. Alokator zaczął wtedy trzymać w R11 inne wartości żyjące w poprzek barier i
+  przy następnej barierze musiał je spillować, także poza pętlami (System.Linq: 223 metody
+  większe). W pętli jest więc `mov r11, reg` zamiast ładowania komórki:
+
+  ```
+  mov  rdx, qword ptr [rip+komórka]   ; preheader
+  LOOP: ...
+  mov  r11, rdx
+  test byte ptr [r11], 2
+  je   DONE
+  call qword ptr [rip+komórka helpera]
+  ```
+- **Zasięg**: w CoreLib 242 pętle, czyli 405 z 46 851 barier (0,9%). Żaden adres nie trafia na
+  stos, 8 pętli trzyma go w rejestrze callee-saved. W System.Linq jest jedna taka metoda, w
+  System.Text.Json trzy, w System.Collections pięć.
+
+**Pomiar.** `ReadBench` R2R, `TieredCompilation=0`, współbieżny Shenandoah, Intel Xeon 2,1 GHz
+(AVX-512), 4 vCPU w maszynie wirtualnej. Miarą jest minimum z kilku przeplatanych uruchomień,
+sparowane przy tym samym położeniu kodu. JIT nie wyrównuje pętli w obrazach AOT, a położenie
+metody potrafi zmienić czas o ±10%. Dlatego benchmark ma metodę wypełniającą o różnej długości,
+która przesuwa pętle o 16, 32 i 48 B. Test A/A (dwie kopie
+identycznego binarium) różni się o ≤1% dla tablicy i listy, ale dla drzewa nawet o 5%.
+
+| Pętla | etap 13 (ns/op, minimum) | wyniesienie, `mov r11, reg` | wyniesienie, adres stale w R11 (bez killa) |
+|---|---|---|---|
+| tablica (`a[i].Value`) | 0,537–0,576 | +1…+14% | +7…+10% |
+| lista (pointer chasing) | 5,08–5,19 | +6,5…+14% | +12…+18% |
+| drzewo (wyszukiwanie BST) | 60,6–65,5 | w szumie (−9…+13%) | w szumie |
+
+- Forma z `mov r11, reg` jest wolniejsza przy każdym z 4 położeń, a forma bez killa przy obu
+  zmierzonych (przesunięcie 0 i 32 B). Dużego zysku nie należało oczekiwać: ścieżką krytyczną
+  obu pętli jest load elementu (`a[i]`, `n.Next`), a ładowanie komórki od niego nie zależy.
+- Przyczyny nie dało się zbadać, bo maszyna wirtualna nie udostępnia liczników PMU. Na innych
+  procesorach wynik może być inny, dlatego kod został, z przełącznikiem.
+- Uwaga do etapu 13: crossgen2 miał wtedy w swoim katalogu Release JIT sprzed poprawki CpObj z
+  etapu 12. W `System.Net.Quic` metoda `MsQuicConfiguration.CacheKey.Equals` była więc
+  skompilowana w MinOpts (poprawnie, tylko wolniej). Pozostałe 171 obrazów jest identycznych z
+  obrazami JIT-u z poprawką, a pomiarów startu to nie dotyczy (Quic nie jest ładowany).
+
 ### Następne kroki
 1. Krótszy final mark przy dużym tempie alokacji: SATB (bariera zapisu przed nadpisaniem w
    JIT i CoreLib) albo kolejka nowych wartości zamiast brudzenia stron.
@@ -1198,4 +1266,5 @@ barierami powstaje z tymi samymi danymi i tak samo jak w oficjalnym buildzie.
 5. Tryb generacyjny (jak generational Shenandoah w OpenJDK): przy dużej ilości żywych danych
    blisko limitu każdy cykl znakuje całą stertę (`GCSimulator_285/295`).
 6. Kolejne katalogi `src/tests` (baseservices, interop) przez `runtime-tests`.
-7. Wyniesienie `mov r11, [komórka]` bariery R2R z pętli (węzeł IR zamiast sekwencji w codegen).
+7. Ocena `JitLoadRefBarrierHoistState=1` (etap 14) na innych procesorach i z licznikami PMU.
+   Jeśli tam się opłaci, kolejnym krokiem byłby kill set bez R11 tylko w pętlach z wyniesieniem.
